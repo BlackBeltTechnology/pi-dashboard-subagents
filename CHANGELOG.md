@@ -6,6 +6,25 @@ All notable changes to this package are documented here. Format follows
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-11-30
+
+### Added
+
+- **Bus API for in-process extensions** (additive minor). Another extension in the same pi runtime can create, steer, interrupt and stop background children over `pi.events`, with no lead-model tool call. See change: add-agent-teams-bus-api and the README section "Bus API for extensions".
+  - `subagents:capabilities` answers `apiVersion: 1`, `features` and live `limits` (empty `features` when `allowBackground` is off).
+  - `subagents:spawn` (`{ request, out }`) starts a **managed** background child with a synchronous reply (`id`, `agentId`, `status`, `queuePosition`, or a `reason`: `no_context`, `cwd_*`, `vetoed`, `unsupported`, `invalid` with `field`, `internal_error`). Per-spawn options: `inline`, `isolated`, `tools` allowlist, `ask: false`, `cwdScope`, own `timeout_s`, and a whitelisted `loader` subset (`extensionFactories`, `noExtensions`, `noContextFiles`, `appendSystemPrompt`, `additionalSkillPaths`, `skillsOverride`, `noSkills`). Every string, array and timer is bounded (timers ≤ 2 147 483 s). A throwing inline extension or `skillsOverride` fails the run before its first prompt (`subagents:failed` `reason: "extension_load_failed"` / `"skills_override_failed"`).
+  - `subagents:steer_request` and `subagents:interrupt_request` (Promise replies) act on one per-run **bus phase**; a steer that lands while a keep-alive run settles goes to an inbox that is delivered once, in order, when the child parks. `subagents:stop` discards undelivered messages and reports `discardedMessages`. An interrupt aborts the turn without a failure (`subagents:completed`, then `subagents:idle { aborted: true }`) and also cancels a continue that still waits for its slot.
+  - **Managed children**: never pushed to the lead model, outside the mailbox, `AgentControl` default coverage, counts and the pending / idle caps; every model-initiated `AgentControl` action naming one is refused with `managed_child`; a keep-alive child stays idle until stopped or its own `idleTtlSec`; `subagents:before_spawn` is veto-only for them. They still emit every `subagents:*` event.
+  - Exactly one activation answers each request (process-wide registry on `globalThis[Symbol.for("pi-dashboard-subagents.bus")]`); reloads leave bounded tombstones that answer `not_alive`; activations of disposed child sessions are retired by a liveness probe.
+  - Typed helpers and constants exported from the package entry: `querySubagentCapabilities`, `requestSubagentSpawn`, `requestSubagentSteer`, `requestSubagentInterrupt`, `SUBAGENTS_BUS_API_VERSION`, `SUBAGENTS_BUS_FEATURES` and the request / reply types.
+- `subagents:idle` gains `aborted?: true`; `subagents:disposed` gains `reason: "timeout"` (managed children only) and `discardedMessages?`; `subagents:completed` gains `discardedMessages?`; `subagents:failed` gains `reason?`.
+- `subagents:created`, `started` (progress ticks too), `completed` and `failed` payloads now also carry `agentId` (the same value as `id`).
+
+### Notes
+
+- Purely additive for callers that do not use the new channels. No existing tool schema, setting or event field changes. `IdleHandle.continueWith(message)` keeps its signature.
+- An id-addressed bus request for an id that no activation holds leaves `out` unset (the consumer's recorded contract); `not_alive` answers known-dead ids (disposed owner, reload tombstone).
+
 ## [0.8.1] - 2026-11-13
 
 ### Changed
