@@ -31,7 +31,7 @@ Lets the parent LLM start subagents that run without blocking it, then check, wa
 
 ### Requirement: `Agent` with `run_in_background: true` SHALL return immediately with an id
 
-The call SHALL register the subagent and return without awaiting it. The text result SHALL contain a short id (`bg-` prefix), the queue position or `running`, and the counts of running, queued and finished-unread background subagents. The run SHALL proceed as a foreground run (same events, semaphore, queue info, `subagents:stop`). Interrupting the parent turn SHALL NOT abort it.
+The call SHALL register the subagent and return without awaiting it. The text result SHALL contain a short id (`bg-` prefix), the queue position or `running`, and the counts of running, queued and finished-unread background subagents, managed children excluded. The run SHALL proceed as a foreground run (same events, semaphore, queue info, `subagents:stop`). Interrupting the parent turn SHALL NOT abort it.
 
 #### Scenario: Immediate return while the run continues
 
@@ -58,6 +58,12 @@ The call SHALL register the subagent and return without awaiting it. The text re
 - **WHEN** a background `Agent` call returns
 - **THEN** its result `details` SHALL NOT contain `agentId`
 - **AND** SHALL contain `background: true` and the short `id`
+
+#### Scenario: Counts exclude managed children
+
+- **GIVEN** two running managed children and no other background subagent
+- **WHEN** a background `Agent` call returns
+- **THEN** its counts SHALL read 1 running
 
 ### Requirement: The `messages` action SHALL return a paged, bounded view of a subagent's timeline
 
@@ -87,7 +93,7 @@ The call SHALL register the subagent and return without awaiting it. The text re
 
 ### Requirement: The `list` action SHALL list the session's background subagents
 
-`AgentControl({ action: "list" })` SHALL return every background subagent of the current activation with id, `subagent_type`, description, status (including `idle`), run, age, token total, cwd and whether a finished result is unread. It SHALL end with counts of running, queued, idle and finished-unread.
+`AgentControl({ action: "list" })` SHALL return every background subagent of the current activation except managed children, with id, `subagent_type`, description, status (including `idle`), run, age, token total, cwd and whether a finished result is unread. It SHALL end with counts of running, queued, idle and finished-unread, managed children excluded.
 
 #### Scenario: Mixed states listed
 
@@ -96,9 +102,15 @@ The call SHALL register the subagent and return without awaiting it. The text re
 - **THEN** all four SHALL be listed with their statuses and cwds
 - **AND** the counts line SHALL read 1 running, 1 queued, 1 idle, and the finished-unread count
 
+#### Scenario: List hides managed children
+
+- **GIVEN** one managed and one non-managed background subagent
+- **WHEN** `AgentControl({ action: "list" })` is called
+- **THEN** only the non-managed subagent SHALL be listed and counted
+
 ### Requirement: The `cancel` action SHALL stop background subagents through the shared stop path
 
-`AgentControl({ action: "cancel", ids, status? })` SHALL accept an id list or `"all"`, optionally filtered by `status` (`queued`|`running`|`idle`). Queued and running ones SHALL stop as with `subagents:stop` (`stopped`, `stoppedBy: "tool"`), settling any pending `ask_parent`. Idle ones SHALL be disposed, keeping their last result. Each id SHALL return `stopped`, `disposed`, `already_finished` or `not_found`, without waiting; partial timelines SHALL stay readable. After the outcomes, the return SHALL include the progress line of every touched child that still has a record.
+`cancel` SHALL take `ids` (list, `"all"` = non-managed) and optional `status` (`queued`|`running`|`idle`). For calls with no managed id (else `managed_child`), queued/running ones SHALL stop via `subagents:stop` (`stoppedBy: "tool"`), settling any `ask_parent`; idle ones SHALL be disposed, keeping the last result; each id SHALL get `stopped`, `disposed`, `already_finished` or `not_found` at once. Partial timelines SHALL stay readable. The return SHALL end with touched children's progress lines.
 
 #### Scenario: Cancel a running subagent
 
@@ -136,9 +148,21 @@ The call SHALL register the subagent and return without awaiting it. The text re
 - **WHEN** `subagents:stop` names a running background subagent
 - **THEN** it SHALL end `stopped` with `stoppedBy: "event"` and its stored result SHALL reflect that
 
+#### Scenario: Cancel all keeps managed children
+
+- **GIVEN** a running managed child and a running non-managed background subagent
+- **WHEN** `AgentControl({ action: "cancel", ids: "all" })` is called
+- **THEN** only the non-managed subagent SHALL be stopped
+
+#### Scenario: Cancel naming a managed id
+
+- **GIVEN** a managed child `bg-m` and a running non-managed `bg-a`
+- **WHEN** `AgentControl({ action: "cancel", ids: ["bg-a", "bg-m"] })` is called
+- **THEN** it SHALL return the `managed_child` error with no per-id outcome, and `bg-a` SHALL keep running
+
 ### Requirement: Outstanding background subagents SHALL be capped by `maxBackgroundPending`
 
-`DashboardAgentSettings` SHALL gain `maxBackgroundPending` (default `8`, `0` = unlimited), read per call. A background spawn while queued+running background subagents ≥ the cap SHALL be rejected as an error result naming the outstanding ids and suggesting the `AgentControl` `status` or `cancel` action. No record or events SHALL be created. Foreground calls and idle subagents SHALL NOT count.
+`DashboardAgentSettings` SHALL gain `maxBackgroundPending` (default `8`, `0` = unlimited), read per call. A background spawn while queued+running background subagents ≥ the cap SHALL be rejected as an error result naming the outstanding ids and suggesting the `AgentControl` `status` or `cancel` action. No record or events SHALL be created. Foreground calls, idle subagents and managed children SHALL NOT count.
 
 #### Scenario: Ninth spawn rejected
 
@@ -153,9 +177,15 @@ The call SHALL register the subagent and return without awaiting it. The text re
 - **WHEN** a foreground `Agent` call is made
 - **THEN** it SHALL NOT be rejected by the pending cap
 
+#### Scenario: Managed children not counted
+
+- **GIVEN** `maxBackgroundPending: 2` and 3 running managed children
+- **WHEN** a background `Agent` call is made
+- **THEN** it SHALL be accepted
+
 ### Requirement: Background subagents SHALL honor an optional run-time limit
 
-`DashboardAgentSettings` SHALL gain `backgroundTimeoutSec` (default `0` = off); `Agent` SHALL accept `timeout_s` overriding it per call. The limit SHALL count from slot grant. On expiry the subagent SHALL be stopped through the shared stop path with `stopReason: "running"` and `stoppedBy: "timeout"`.
+`DashboardAgentSettings` SHALL gain `backgroundTimeoutSec` (default `0` = off); `Agent` SHALL accept `timeout_s` overriding it per call. A managed child SHALL use only its own `timeout_s`, if given, and never `backgroundTimeoutSec`. The limit SHALL count from slot grant. On expiry the subagent SHALL be stopped through the shared stop path with `stopReason: "running"` and `stoppedBy: "timeout"`.
 
 #### Scenario: Timeout aborts a long run
 
@@ -168,6 +198,12 @@ The call SHALL register the subagent and return without awaiting it. The text re
 - **GIVEN** `timeout_s: 60` and the subagent waited 120 s in `queued`
 - **WHEN** it starts running
 - **THEN** it SHALL still have 60 s before the limit applies
+
+#### Scenario: Managed child ignores the global limit
+
+- **GIVEN** `backgroundTimeoutSec: 60` and a managed child spawned without `timeout_s`
+- **WHEN** its run is still going 90 s after starting
+- **THEN** it SHALL NOT be stopped
 
 ### Requirement: Background subagents SHALL be stopped on session shutdown
 
@@ -187,7 +223,7 @@ On `session_shutdown`, every queued or running background subagent of the activa
 
 ### Requirement: Background subagents SHALL be managed through one `AgentControl` tool
 
-Every parent-side background operation SHALL be an `action` of one tool, `AgentControl`: `wait`, `list`, `messages`, `cancel`, `reply` and `steer`. Each action SHALL accept only its own parameters. An unknown action, or missing required parameters, SHALL return an error result naming the valid actions. The tools `AgentStatus`, `AgentMessages`, `AgentList` and `AgentCancel` SHALL NOT be registered, and there SHALL be no `status` action.
+Every parent-side background operation SHALL be an `action` of one tool, `AgentControl`: `wait`, `list`, `messages`, `cancel`, `reply`, `steer`. Each action SHALL accept only its own parameters. An unknown action or missing required parameters SHALL return an error naming the valid actions. `AgentStatus`, `AgentMessages`, `AgentList`, `AgentCancel` and a `status` action SHALL NOT be registered. Naming a managed child by id SHALL return a `managed_child` error with the owner, acting on no id.
 
 #### Scenario: One tool for every action
 
@@ -208,6 +244,19 @@ Every parent-side background operation SHALL be an `action` of one tool, `AgentC
 
 - **WHEN** `AgentControl({ action: "reply" })` is called without `id`, `question_id` and `answer` or `replies`
 - **THEN** it SHALL return an error result naming the missing parameters
+
+#### Scenario: Explicit managed id refused
+
+- **GIVEN** a managed child `bg-m` owned by `agent-teams`
+- **WHEN** `AgentControl({ action: "steer", id: "bg-m", message: "x" })` is called
+- **THEN** it SHALL return an error result with `reason: "managed_child"` naming `agent-teams`
+- **AND** no `subagents:steer` SHALL be emitted
+
+#### Scenario: Mixed ids refused as a whole
+
+- **GIVEN** a managed child `bg-m` and a running non-managed `bg-a`
+- **WHEN** `AgentControl({ action: "cancel", ids: ["bg-a", "bg-m"] })` is called
+- **THEN** it SHALL return the `managed_child` error and `bg-a` SHALL keep running
 
 ### Requirement: Finished background results SHALL be stored and readable
 

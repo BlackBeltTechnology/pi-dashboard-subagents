@@ -34,12 +34,17 @@ The extension SHALL keep one mailbox per parent activation. The mailbox SHALL be
 
 ### Requirement: Background subagents SHALL be given an `ask_parent` tool
 
-Every background subagent's tool set SHALL include `ask_parent({ question })`. Foreground subagents SHALL NOT receive it. A call SHALL post a `question` entry with a fresh `question_id` and block until the parent replies or the subagent is stopped. There SHALL be no ask timeout.
+Every background subagent's tool set SHALL include `ask_parent({ question })`, except children spawned through `subagents:spawn` with `ask: false`, or a bus spawn without `ask`. Foreground subagents SHALL NOT receive it. A call SHALL post a `question` entry with a fresh `question_id` and block until the parent replies or the subagent is stopped. There SHALL be no ask timeout.
 
 #### Scenario: Foreground child has no ask tool
 
 - **WHEN** a foreground `Agent` call spawns a subagent
 - **THEN** the subagent's active tools SHALL NOT include `ask_parent`
+
+#### Scenario: Bus spawn without ask
+
+- **WHEN** a `subagents:spawn` request with `ask: false`, or with no `ask`, starts a child
+- **THEN** the child's active tools SHALL NOT include `ask_parent`, even when `tools` lists it
 
 #### Scenario: Answer returned as tool result
 
@@ -234,7 +239,7 @@ The return SHALL hold one block per covered child: its progress line, then its r
 
 ### Requirement: Finished background subagents SHALL stay idle until evicted
 
-After a background run ends, the subagent's session SHALL stay alive with status `idle` and SHALL release its concurrency slot. It SHALL be disposed when idle longer than `backgroundIdleTtlSec` (default 600; `0` disposes at once), when idle subagents exceed `maxIdleBackground` (default 4, oldest first), on `cancel`, or on `session_shutdown`.
+After a background run ends, the subagent's session SHALL stay alive with status `idle` and SHALL release its concurrency slot. It SHALL be disposed when idle longer than `backgroundIdleTtlSec` (default 600; `0` disposes at once), when idle subagents exceed `maxIdleBackground` (default 4, oldest first), on `cancel`, or on `session_shutdown`. Managed keep-alive children SHALL be exempt from the TTL and the idle cap.
 
 #### Scenario: Idle releases the slot
 
@@ -253,6 +258,12 @@ After a background run ends, the subagent's session SHALL stay alive with status
 - **GIVEN** `backgroundIdleTtlSec: 0`
 - **WHEN** a background run ends
 - **THEN** the session SHALL be disposed immediately and the stored result SHALL stay readable
+
+#### Scenario: Managed idle children neither evicted nor counted
+
+- **GIVEN** `maxIdleBackground: 1`, one idle non-managed subagent `bg-a` and two idle managed keep-alive children
+- **WHEN** `bg-b` (non-managed) becomes idle
+- **THEN** only `bg-a` SHALL be disposed and both managed children SHALL stay idle
 
 ### Requirement: Mailbox entries SHALL be pushed to the parent when it is not waiting
 
@@ -330,3 +341,26 @@ Each of `steer` and `reply` SHALL append, after its per-id outcome, the progress
 - **GIVEN** `bg-a` is asking `q1` with 1.2k tokens
 - **WHEN** `AgentControl({ action: "reply", id: "bg-a", question_id: "q1", answer: "yes" })` returns
 - **THEN** the return SHALL include `bg-a`'s progress line with `1.2k tokens`
+
+### Requirement: Managed children SHALL post no mailbox entries
+
+A managed child's run results SHALL NOT become pending mailbox entries. For a managed child, no `subagents:mail`, `subagents:push` or `subagents:result_read` SHALL be emitted, and no message SHALL be sent to the parent. Its runs SHALL still be persisted as `subagents:run` entries. `wait` without `ids` SHALL NOT watch managed children.
+
+#### Scenario: No push to the lead
+
+- **GIVEN** `notifyParent: true` and an idle parent
+- **WHEN** a managed child finishes a run
+- **THEN** no `sendMessage` SHALL be made on the parent
+- **AND** a `subagents:run` custom entry SHALL be appended
+
+#### Scenario: Wait never returns a managed result
+
+- **GIVEN** a managed child finished a run and a non-managed child is running
+- **WHEN** `AgentControl({ action: "wait", until: "all" })` returns
+- **THEN** its entries SHALL contain no entry for the managed child
+
+#### Scenario: Default wait skips managed children
+
+- **GIVEN** one running managed child and no other background subagent
+- **WHEN** `AgentControl({ action: "wait" })` is called
+- **THEN** it SHALL return at once saying there is nothing to wait for
