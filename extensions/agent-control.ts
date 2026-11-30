@@ -27,6 +27,7 @@ import {
   makeAgentMessagesTool,
   missLine,
   progressLine,
+  progressStatusOf,
   statusOf,
   type StopAgent,
 } from "./background-tools.js";
@@ -120,16 +121,22 @@ function waitAction(registry: BackgroundRegistry, orch: Orchestrator): ActionHan
     // Live progress over the children the wait is about (explicit ids, else every live one).
     const watched = (): BackgroundRecord[] => {
       if (ids && ids.length > 0) {
-        return ids.map((id) => registry.lookup(id)).filter((r): r is BackgroundRecord => typeof r !== "string");
+        return [...new Set(ids)]
+          .map((id) => registry.lookup(id)).filter((r): r is BackgroundRecord => typeof r !== "string");
       }
       return registry.list().filter((r) => !r.managed && (r.status === "queued" || r.status === "running" || r.asking !== undefined));
     };
     const push = onUpdate
       ? throttle(() => {
           const recs = watched();
+          const now = Date.now(); // one clock per frame: text ask form === roster `asking`
           onUpdate({
-            content: [{ type: "text", text: recs.length ? recs.map((r) => progressLine(r)).join("\n") : "Waiting…" }],
-            details: { progress: recs.map((r) => r.id), counts: registry.counts() },
+            content: [{ type: "text", text: recs.length ? recs.map((r) => progressLine(r, now)).join("\n") : "Waiting…" }],
+            details: {
+              progress: recs.map((r) => r.id),
+              counts: registry.counts(),
+              agents: recs.map((r) => progressStatusOf(r, now)),
+            },
           });
         }, PROGRESS_THROTTLE_MS)
       : undefined;

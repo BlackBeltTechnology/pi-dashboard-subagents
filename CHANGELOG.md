@@ -6,6 +6,14 @@ All notable changes to this package are documented here. Format follows
 
 ## [Unreleased]
 
+### Added
+
+- `AgentControl` `wait` progress updates carry `details.agents`: one structured entry per covered child, same order as `details.progress`, same shape as the final return's `details.agents` minus `result` and `error`. Additive; `progress`, `counts` and the text lines are unchanged. See change: add-wait-progress-roster.
+
+### Fixed
+
+- `wait` with duplicate explicit `ids` covers each child once in progress updates (text lines and `details.progress`).
+
 ## [0.9.0] - 2026-11-30
 
 ### Added

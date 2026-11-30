@@ -85,7 +85,7 @@ export function countsLine(c: BackgroundCounts): string {
   return `${c.running} running, ${c.queued} queued, ${c.idle} idle, ${c.finishedUnread} finished-unread`;
 }
 
-export function statusOf(record: BackgroundRecord): BackgroundAgentStatus {
+export function statusOf(record: BackgroundRecord, now = Date.now()): BackgroundAgentStatus {
   const latest = record.latest;
   const r = record.result;
   return {
@@ -97,7 +97,7 @@ export function statusOf(record: BackgroundRecord): BackgroundAgentStatus {
     ...(record.cwd !== undefined ? { cwd: record.cwd } : {}),
     run: record.run,
     ...(latest?.turnCount !== undefined ? { turns: latest.turnCount } : {}),
-    ...(record.asking ? { asking: askLineOf(record) } : {}),
+    ...(record.asking ? { asking: askLineOf(record, now) } : {}),
     ...(latest?.activity && record.status === "running" ? { activity: latest.activity } : {}),
     ...(record.status === "queued" && latest?.queuePosition !== undefined
       ? { queuePosition: latest.queuePosition }
@@ -108,6 +108,15 @@ export function statusOf(record: BackgroundRecord): BackgroundAgentStatus {
     ...(r?.stopReason ? { stopReason: r.stopReason } : {}),
     ...(r?.stoppedBy ? { stoppedBy: r.stoppedBy } : {}),
   };
+}
+
+/** `statusOf` entry in a `wait` progress roster: no unbounded text fields. */
+export type BackgroundAgentProgress = Omit<BackgroundAgentStatus, "result" | "error">;
+
+/** `statusOf` without `result`/`error`. See change: add-wait-progress-roster. */
+export function progressStatusOf(record: BackgroundRecord, now = Date.now()): BackgroundAgentProgress {
+  const { result: _result, error: _error, ...rest } = statusOf(record, now);
+  return rest;
 }
 
 export function summaryOf(record: BackgroundRecord, now = Date.now()): BackgroundAgentSummary {
@@ -214,7 +223,7 @@ function lastTextTail(record: BackgroundRecord): string | undefined {
  * `cancel`. See change: agent-control-unified-wait (D5).
  */
 export function progressLine(record: BackgroundRecord, now = Date.now()): string {
-  const s = statusOf(record);
+  const s = statusOf(record, now);
   const ask = askLineOf(record, now);
   const tail = record.status === "running" ? lastTextTail(record) : undefined;
   return [
