@@ -143,6 +143,8 @@ export interface FakePi {
   tool(name: string): any;
   /** Fire a lifecycle event (`session_start`, `session_shutdown`, …) with `ctx` on every registered handler. */
   fire(event: string, payload?: unknown, ctx?: unknown): Promise<void>;
+  /** Like `fire`, but every handler runs synchronously (callable from inside an event handler). */
+  fireSync(event: string, payload?: unknown, ctx?: unknown): void;
   /** Runtime invalidated by pi: `events.emit` / `events.on` throw (as pi's `assertActive`). */
   invalidate(message?: string): void;
 }
@@ -180,6 +182,9 @@ export function fakePi(bus: FakeBus = createFakeBus()): FakePi {
     async fire(event, payload = {}, ctx = {}) {
       for (const h of lifecycle.get(event) ?? []) await h(payload, ctx);
     },
+    fireSync(event, payload = {}, ctx = {}) {
+      for (const h of lifecycle.get(event) ?? []) void h(payload, ctx);
+    },
     invalidate(message = "This extension ctx is stale after session replacement or reload.") {
       stale = message;
     },
@@ -201,6 +206,10 @@ export interface FakeHandle {
   prompts: string[];
   /** Steer / follow-up texts, in call order (`steer:` / `followUp:` prefixed). */
   queued: string[];
+  /** Text of the partial assistant message an `abort()` leaves behind. */
+  abortText: string;
+  /** Runs before pi's run becomes active (`agentStart` mode only): where an interrupt lands inside `prompt`. */
+  beforeAgentStart?: () => void;
 }
 
 const ALL_TOOLS = ["Read", "Agent", "AgentControl"];
@@ -209,6 +218,9 @@ export function makeFakeSession(opts: any, extra: { tools?: string[]; agentStart
   let listener: ((e: any) => void) | undefined;
   let resolve: (() => void) | undefined;
   let runs = 0;
+  // pi's `abort()` is a no-op until the run is active; with `agentStart` the run activates at `agent_start`.
+  let active = !extra.agentStart;
+  const handle = { abortText: "" } as { abortText: string; beforeAgentStart?: () => void };
   const prompts: string[] = [];
   const queued: string[] = [];
   const emit = (e: any) => listener?.(e);
@@ -242,7 +254,11 @@ export function makeFakeSession(opts: any, extra: { tools?: string[]; agentStart
           prompts.push(text);
           session.lastPrompt = text;
           resolve = res;
-          if (extra.agentStart) emit({ type: "agent_start" });
+          if (extra.agentStart) {
+            handle.beforeAgentStart?.();
+            active = true;
+            emit({ type: "agent_start" });
+          }
         }),
     ),
     steer: vi.fn(async (m: string) => {
@@ -254,9 +270,27 @@ export function makeFakeSession(opts: any, extra: { tools?: string[]; agentStart
       return "queued";
     }),
     dispose: vi.fn(),
-    abort: vi.fn(async () => finish({ stopReason: "aborted", content: [] })),
+    abort: vi.fn(async () => {
+      if (!active) return;
+      finish({ stopReason: "aborted", content: handle.abortText ? [{ type: "text", text: handle.abortText }] : [] });
+    }),
   };
-  return { session, opts, emit, finish, runs: () => runs, prompts, queued };
+  const out = { session, opts, emit, finish, runs: () => runs, prompts, queued } as unknown as FakeHandle;
+  Object.defineProperty(out, "abortText", { get: () => handle.abortText, set: (v: string) => void (handle.abortText = v) });
+  Object.defineProperty(out, "beforeAgentStart", { get: () => handle.beforeAgentStart, set: (v) => void (handle.beforeAgentStart = v) });
+  return out;
+}
+
+/** Every fake child session of the current test, so `drainSessions` can end runs a failed test left holding a slot. */
+const allHandles: FakeHandle[] = [];
+
+/** End every still-running fake run (the semaphore is process-wide: a leaked slot would starve later tests). */
+export async function drainSessions(): Promise<void> {
+  for (let i = 0; i < 4; i++) {
+    for (const h of allHandles) h.finish();
+    await tick();
+  }
+  allHandles.length = 0;
 }
 
 export function installSessions(extra: Parameters<typeof makeFakeSession>[1] = {}): FakeHandle[] {
@@ -265,6 +299,7 @@ export function installSessions(extra: Parameters<typeof makeFakeSession>[1] = {
   createAgentSessionMock.mockImplementation(async (opts: any) => {
     const h = makeFakeSession(opts, extra);
     created.push(h);
+    allHandles.push(h);
     return { session: h.session };
   });
   return created;

@@ -15,7 +15,7 @@
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
-import type { AgentControlRegistry } from "./agent.js";
+import type { AgentControlRegistry, BusPhase } from "./agent.js";
 import type { BackgroundRecord, BackgroundRegistry } from "./background.js";
 import type { Orchestrator } from "./orchestration.js";
 import type {
@@ -305,6 +305,8 @@ export interface BusActivation {
   join?: () => string;
   steer: OwnerSteer;
   interrupt: OwnerInterrupt;
+  /** Bus phase of one of its managed children (diagnostics and tests). */
+  phase?: (id: string) => BusPhase | undefined;
 }
 
 export interface BusRegistry {
@@ -334,6 +336,7 @@ export interface BusActivationInit {
   probe(): boolean;
   steer?: OwnerSteer;
   interrupt?: OwnerInterrupt;
+  phase?: (id: string) => BusPhase | undefined;
 }
 
 const notOwned = (): Promise<never> => Promise.reject(new Error("no managed child"));
@@ -350,6 +353,7 @@ export function addActivation(init: BusActivationInit): BusActivation {
     probe: init.probe,
     steer: init.steer ?? notOwned,
     interrupt: init.interrupt ?? notOwned,
+    ...(init.phase ? { phase: init.phase } : {}),
   };
   getBusRegistry().activations.push(entry);
   return entry;
@@ -518,6 +522,8 @@ export function isManagedIdTaken(id: string): boolean {
 export interface BusOwnerOps {
   steer: OwnerSteer;
   interrupt: OwnerInterrupt;
+  /** The bus phase of one of this activation's managed children (diagnostics and tests). */
+  phase(id: string): BusPhase | undefined;
 }
 
 /**
@@ -574,6 +580,10 @@ export function createOwnerOps(d: {
       const rec = find(id);
       if (!rec) return "not_found";
       return d.controls.get(rec.agentId)?.interrupt?.() ?? "not_alive";
+    },
+    phase(id) {
+      const rec = find(id);
+      return rec ? (d.controls.get(rec.agentId)?.busPhase?.() ?? "terminal") : undefined;
     },
   };
 }
@@ -647,11 +657,13 @@ export function registerBusApi(deps: BusApiDeps): BusApi {
     },
     steer: (id, message, mode) => (deps.owner ? deps.owner.steer(id, message, mode) : Promise.resolve("not_found")),
     interrupt: (id) => (deps.owner ? deps.owner.interrupt(id) : Promise.resolve("not_found")),
+    ...(deps.owner ? { phase: (id: string) => deps.owner!.phase(id) } : {}),
   });
 
   const listed = (): boolean => getBusRegistry().activations.includes(activation);
   /** A removed activation answers only when no listed activation shares its bus (design D1). */
-  const aloneOnBus = (): boolean => !listed() && onBus(activation.busId).length === 0;
+  const aloneOnBus = (): boolean =>
+    !listed() && (activation.busId === undefined ? getBusRegistry().activations.length === 0 : onBus(activation.busId).length === 0);
   /** Reading a captured context that pi has invalidated retires this activation, which then does not claim. */
   const retiredAsStale = (): boolean => {
     if (ctx === undefined || !listed()) return false;
