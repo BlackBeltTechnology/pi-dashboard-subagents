@@ -13,6 +13,7 @@ import { join } from "node:path";
 import {
   createAgentSessionMock,
   createFakeBus,
+  discovery,
   emitCaps,
   emitInterrupt,
   emitSpawn,
@@ -27,6 +28,7 @@ import {
   setupDirs,
   spawnFields,
   teardownDirs,
+  text,
   tick,
   writeConfig,
 } from "./bus-harness.js";
@@ -510,5 +512,489 @@ describe("lifecycle event payloads", () => {
     const failed = ofChannel(fp.emitted, "subagents:failed");
     expect(failed).toHaveLength(1);
     expect(failed[0].agentId).toBe(second.out.agentId);
+  });
+});
+
+// ─── 6. per-spawn options and loader whitelist (consumer 1.5, 1.6) ───────
+
+const historyCtx = (): Record<string, unknown> => ({
+  sessionManager: { getBranch: () => [{ type: "message", message: { role: "user", content: "LEADHISTORY" } }] },
+});
+
+describe("per-spawn options", () => {
+  it("inline: true ignores a matching agent .md (control: without it the .md block is injected)", async () => {
+    const created = installSessions();
+    mkdirSync(join(env.cwd, ".pi", "agents"), { recursive: true });
+    writeFileSync(join(env.cwd, ".pi", "agents", "reviewer.md"), "---\nprompt: SECRETBLOCK\n---\nbody\n");
+    const fp = await lead();
+    emitSpawn(fp, spawnFields({ subagent_type: "reviewer", inline: false }));
+    emitSpawn(fp, spawnFields({ subagent_type: "reviewer", inline: true }));
+    await tick();
+    expect(created[0]!.session.lastPrompt).toContain("SECRETBLOCK");
+    expect(created[1]!.session.lastPrompt).not.toContain("SECRETBLOCK");
+    created.forEach((c) => c.finish());
+    await tick();
+  });
+
+  it("isolated: true drops <parent-context> even with exposeInheritanceInTool off; isolated: false keeps it", async () => {
+    const created = installSessions();
+    const fp = await lead({ ctx: historyCtx() });
+    emitSpawn(fp, spawnFields({ isolated: false }));
+    emitSpawn(fp, spawnFields({ isolated: true }));
+    await tick();
+    expect(created[0]!.session.lastPrompt).toContain("<parent-context>");
+    expect(created[1]!.session.lastPrompt).not.toContain("<parent-context>");
+    created.forEach((c) => c.finish());
+    await tick();
+  });
+
+  it("tools is the active-tool allowlist, intersected with the child's tools; Agent and AgentControl stay stripped", async () => {
+    const created = installSessions({ tools: ["Read", "Agent", "AgentControl", "team_send", "bash"] });
+    const fp = await lead();
+    emitSpawn(fp, spawnFields({ tools: ["Read", "team_send"] }));
+    await tick();
+    expect(created[0]!.session.setActiveToolsByName).toHaveBeenCalledWith(["Read", "team_send"]);
+    created[0]!.finish();
+    await tick();
+  });
+
+  it.each([
+    ["an empty list", [], []],
+    ["only management tools", ["Agent", "AgentControl"], []],
+    ["unknown names are dropped", ["Read", "nope"], ["Read"]],
+    ["ask_parent is never granted", ["Read", "ask_parent"], ["Read"]],
+  ])("tools: %s → active tools %j (never the parent's full set)", async (_n, tools, expected) => {
+    const created = installSessions({ tools: ["Read", "Agent", "AgentControl", "bash"] });
+    const fp = await lead();
+    emitSpawn(fp, spawnFields({ tools }));
+    await tick();
+    expect(created[0]!.session.setActiveToolsByName).toHaveBeenCalledWith(expected);
+    created[0]!.finish();
+    await tick();
+  });
+
+  it("no tools key keeps every tool except the management ones; ask absent or false gives no ask_parent", async () => {
+    const created = installSessions({ tools: ["Read", "Agent", "AgentControl", "bash"] });
+    const fp = await lead();
+    emitSpawn(fp, spawnFields());
+    emitSpawn(fp, spawnFields({ ask: false }));
+    await tick();
+    for (const c of created) {
+      expect(c.session.setActiveToolsByName).toHaveBeenCalledWith(["Read", "bash"]);
+      expect((c.opts.customTools ?? []).map((t: any) => t.name)).not.toContain("ask_parent");
+    }
+    created.forEach((c) => c.finish());
+    await tick();
+  });
+});
+
+describe("loader whitelist", () => {
+  it("passes the whitelisted keys to the child loader after the fixed options; noSkills defaults to true", async () => {
+    const created = installSessions();
+    const factory = (): void => {};
+    const fp = await lead();
+    emitSpawn(fp, spawnFields({ loader: { extensionFactories: [factory], noExtensions: true, noContextFiles: true, appendSystemPrompt: ["You are teammate T."], additionalSkillPaths: ["/s"], noSkills: false } }));
+    emitSpawn(fp, spawnFields());
+    await tick();
+    const [a, b] = loaders.map((l) => l.opts);
+    expect(a).toMatchObject({ noExtensions: true, noContextFiles: true, appendSystemPrompt: ["You are teammate T."], additionalSkillPaths: ["/s"], noSkills: false, noPromptTemplates: true, noThemes: true });
+    expect(a!.extensionFactories).toEqual([factory]);
+    expect(typeof a!.extensionsOverride).toBe("function"); // settlement stripping stays ours
+    expect(b!.noSkills).toBe(true);
+    expect(b).not.toHaveProperty("noExtensions");
+    expect(b).not.toHaveProperty("extensionFactories");
+    created.forEach((c) => c.finish());
+    await tick();
+  });
+
+  it("skillsOverride is called with the discovered skills and its result is the child's skill set", async () => {
+    const created = installSessions();
+    discovery.skills = [{ name: "a" }, { name: "b" }];
+    const seen: unknown[] = [];
+    const fp = await lead();
+    emitSpawn(
+      fp,
+      spawnFields({
+        loader: {
+          noSkills: false,
+          skillsOverride: (base: { skills: unknown[] }) => {
+            seen.push(base.skills);
+            return { skills: [{ name: "a" }], diagnostics: [] };
+          },
+        },
+      }),
+    );
+    await tick();
+    expect(seen).toEqual([[{ name: "a" }, { name: "b" }]]);
+    expect(loaders[0]!.skills).toEqual([{ name: "a" }]);
+    created[0]!.finish();
+    await tick();
+  });
+
+  it("an extensionsOverride key is unsupported and nothing is created", async () => {
+    const created = installSessions();
+    const fp = await lead();
+    const p = emitSpawn(fp, spawnFields({ loader: { extensionsOverride: () => ({}) } }));
+    expect(p.out).toMatchObject({ ok: false, reason: "unsupported" });
+    expect(created).toHaveLength(0);
+  });
+});
+
+// ─── 6.6 / 6.7: loader failures (design D13) ─────────────────────────────
+
+describe("loader failure", () => {
+  it("a throwing inline factory fails the run before its first prompt: extension_load_failed, no started, no idle", async () => {
+    const created = installSessions();
+    const fp = await lead();
+    emitSpawn(fp, spawnFields({ loader: { extensionFactories: [() => { throw new Error("boom"); }] } }));
+    await tick();
+    const failed = ofChannel(fp.emitted, "subagents:failed");
+    expect(failed).toHaveLength(1);
+    expect(failed[0]).toMatchObject({ reason: "extension_load_failed" });
+    expect(failed[0].error).toContain("boom");
+    expect(ofChannel(fp.emitted, "subagents:started")).toEqual([]);
+    expect(ofChannel(fp.emitted, "subagents:idle")).toEqual([]);
+    expect(created).toHaveLength(0); // no session was ever created
+  });
+
+  it("the failing child frees its slot: with maxConcurrent 1 the queued spawn starts after it", async () => {
+    writeConfig({ maxConcurrent: 1 });
+    const created = installSessions();
+    const fp = await lead();
+    const first = emitSpawn(fp, spawnFields({ loader: { extensionFactories: [() => { throw new Error("boom"); }] } }));
+    const second = emitSpawn(fp);
+    expect(first.out.status).toBe("running");
+    expect(second.out.status).toBe("queued");
+    await tick();
+    expect(ofChannel(fp.emitted, "subagents:failed")).toHaveLength(1);
+    expect(created).toHaveLength(1); // the queued one started
+    created[0]!.finish();
+    await tick();
+  });
+
+  it("a throwing settings/project extension does not fail the run", async () => {
+    const created = installSessions();
+    discovery.errors = [{ path: "/proj/.pi/extensions/bad.ts", error: "nope" }];
+    const fp = await lead();
+    emitSpawn(fp);
+    await tick();
+    expect(ofChannel(fp.emitted, "subagents:failed")).toEqual([]);
+    expect(created).toHaveLength(1);
+    created[0]!.finish();
+    await tick();
+  });
+
+  it.each([
+    ["throws", () => { throw new Error("bad"); }, "bad"],
+    ["returns a malformed result", () => ({ skills: "x" }), "no { skills, diagnostics }"],
+    ["returns 257 skills", () => ({ skills: Array.from({ length: 257 }, (_, i) => ({ i })), diagnostics: [] }), "257 skills"],
+  ])("skillsOverride that %s → skills_override_failed before started", async (_n, skillsOverride, fragment) => {
+    const created = installSessions();
+    const fp = await lead();
+    emitSpawn(fp, spawnFields({ loader: { noSkills: false, skillsOverride } }));
+    await tick();
+    const failed = ofChannel(fp.emitted, "subagents:failed");
+    expect(failed).toHaveLength(1);
+    expect(failed[0]).toMatchObject({ reason: "skills_override_failed" });
+    expect(failed[0].error).toContain(fragment);
+    expect(ofChannel(fp.emitted, "subagents:started")).toEqual([]);
+    expect(ofChannel(fp.emitted, "subagents:idle")).toEqual([]);
+    expect(created).toHaveLength(0);
+  });
+
+  it("a skillsOverride returning exactly 256 skills is accepted", async () => {
+    const created = installSessions();
+    const fp = await lead();
+    emitSpawn(fp, spawnFields({ loader: { noSkills: false, skillsOverride: () => ({ skills: Array.from({ length: 256 }, (_, i) => ({ i })), diagnostics: [] }) } }));
+    await tick();
+    expect(ofChannel(fp.emitted, "subagents:failed")).toEqual([]);
+    expect(created).toHaveLength(1);
+    created[0]!.finish();
+    await tick();
+  });
+});
+
+// ─── 7. managed children (consumer 1.7) ──────────────────────────────────
+
+const control = (fp: ReturnType<typeof fakePi>, params: Record<string, unknown>) =>
+  fp.tool("AgentControl").execute("tc", params, undefined, undefined, makeCtx());
+const spawnBg = async (fp: ReturnType<typeof fakePi>, params: Record<string, unknown> = {}): Promise<string> => {
+  const res = await fp.tool("Agent").execute("tc", { subagent_type: "t", description: "d", prompt: "p", run_in_background: true, ...params }, undefined, undefined, makeCtx());
+  await tick();
+  return res.details.id as string;
+};
+
+describe("managed children: invisible to the lead model", () => {
+  it("post no mailbox entry: no sendMessage, mail, push or result_read; subagents:run is still appended", async () => {
+    writeConfig({ notifyParent: true });
+    const created = installSessions();
+    const fp = await lead();
+    emitSpawn(fp, spawnFields({ managed: { owner: "o", keepAlive: true } }));
+    emitSpawn(fp, spawnFields({ managed: { owner: "o" } }));
+    await tick();
+    created.forEach((c) => c.finish());
+    await tick();
+    vi.useFakeTimers();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(fp.pi.sendMessage).not.toHaveBeenCalled();
+    for (const ch of ["subagents:mail", "subagents:push", "subagents:result_read"]) expect(ofChannel(fp.emitted, ch)).toEqual([]);
+    expect(fp.pi.appendEntry.mock.calls.filter((c: any[]) => c[0] === "subagents:run")).toHaveLength(2);
+  });
+
+  it("default wait covers no managed child: nothing to wait for", async () => {
+    const created = installSessions();
+    const fp = await lead();
+    emitSpawn(fp);
+    await tick();
+    const res = await control(fp, { action: "wait", until: "all", timeout_s: 5 });
+    expect(text(res)).toMatch(/nothing to wait for/i);
+    created[0]!.finish();
+    await tick();
+  });
+
+  it("list, cancel all and the counts skip managed children", async () => {
+    const created = installSessions();
+    const fp = await lead();
+    emitSpawn(fp);
+    emitSpawn(fp);
+    const bgId = await spawnBg(fp);
+    await tick();
+    const list = await control(fp, { action: "list" });
+    expect(list.details.agents.map((a: any) => a.id)).toEqual([bgId]);
+    expect(text(list)).toMatch(/1 running/);
+    const cancel = await control(fp, { action: "cancel", ids: "all" });
+    await tick();
+    expect(JSON.stringify(cancel.details)).toContain(bgId);
+    expect(created[2]!.session.abort).toHaveBeenCalled(); // the non-managed one was stopped
+    expect(created[0]!.session.abort).not.toHaveBeenCalled();
+    expect(created[1]!.session.abort).not.toHaveBeenCalled();
+    created[0]!.finish();
+    created[1]!.finish();
+    await tick();
+  });
+
+  it("an Agent background spawn reports counts without the managed children", async () => {
+    const created = installSessions();
+    const fp = await lead();
+    emitSpawn(fp);
+    emitSpawn(fp);
+    const res = await fp.tool("Agent").execute("tc", { subagent_type: "t", description: "d", prompt: "p", run_in_background: true }, undefined, undefined, makeCtx());
+    await tick();
+    expect(res.details.counts).toMatchObject({ running: 1, queued: 0 });
+    expect(text(res)).toMatch(/1 running/);
+    created.forEach((c) => c.finish());
+    await tick();
+  });
+
+  it("explicit ids are refused with managed_child naming the owner, acting on nothing (mixed ids included)", async () => {
+    const created = installSessions();
+    const fp = await lead();
+    const m = emitSpawn(fp, spawnFields({ managed: { owner: "agent-teams", keepAlive: true } }));
+    const bgId = await spawnBg(fp);
+    const actions: Array<Record<string, unknown>> = [
+      { action: "wait", ids: [m.out.id], until: "none" },
+      { action: "wait", ids: [bgId, m.out.id], until: "none" },
+      { action: "messages", id: m.out.id },
+      { action: "cancel", ids: [m.out.id] },
+      { action: "cancel", ids: [bgId, m.out.id] },
+      { action: "reply", id: m.out.id, question_id: "q1", answer: "x" },
+      { action: "reply", replies: [{ id: m.out.id, question_id: "q1", answer: "x" }] },
+      { action: "steer", id: m.out.id, message: "hello" },
+      { action: "steer", ids: [bgId, m.out.id], message: "hello" },
+      { action: "wait", ids: [m.out.agentId], until: "none" },
+    ];
+    for (const a of actions) {
+      const res = await control(fp, a);
+      expect(res.isError).toBe(true);
+      expect(res.details).toMatchObject({ reason: "managed_child" });
+      expect(text(res)).toContain("agent-teams");
+    }
+    await tick();
+    expect(created[1]!.session.abort).not.toHaveBeenCalled(); // bg keeps running
+    expect(created[0]!.session.steer).not.toHaveBeenCalled();
+    expect(created[0]!.session.followUp).not.toHaveBeenCalled();
+    created.forEach((c) => c.finish());
+    await tick();
+  });
+
+  it("managed children are outside the pending cap", async () => {
+    writeConfig({ maxBackgroundPending: 2 });
+    const created = installSessions();
+    const fp = await lead();
+    for (let i = 0; i < 3; i++) emitSpawn(fp);
+    const res = await fp.tool("Agent").execute("tc", { subagent_type: "t", description: "d", prompt: "p", run_in_background: true }, undefined, undefined, makeCtx());
+    expect(res.isError).toBeFalsy();
+    await tick();
+    created.forEach((c) => c.finish());
+    await tick();
+  });
+
+  it("subagents:list and subagents:get still return managed records (plugin surface, not model)", async () => {
+    const created = installSessions();
+    const fp = await lead();
+    const m = emitSpawn(fp);
+    await tick();
+    const q: { out?: any[] } = {};
+    fp.pi.events.emit("subagents:list", q);
+    expect(q.out?.map((r) => r.id)).toEqual([m.out.id]);
+    created[0]!.finish();
+    await tick();
+  });
+});
+
+// ─── 7.5 / 7.6: keep-alive, TTL, timeouts, stop (design D5) ──────────────
+
+describe("managed keep-alive", () => {
+  const stop = (fp: ReturnType<typeof fakePi>, agentId: string) => fp.pi.events.emit("subagents:stop", { agentId });
+  const settle = async (ms = 0) => {
+    await vi.advanceTimersByTimeAsync(ms);
+    await tick();
+  };
+
+  it.each([[1], [0]])("survives backgroundIdleTtlSec %d: stays idle and a steer answers started", async (ttl) => {
+    vi.useFakeTimers();
+    writeConfig({ backgroundIdleTtlSec: ttl });
+    const created = installSessions();
+    const fp = await lead();
+    const m = emitSpawn(fp);
+    await settle();
+    created[0]!.finish();
+    await settle(5_000);
+    expect(ofChannel(fp.emitted, "subagents:disposed")).toEqual([]);
+    expect(await emitSteer(fp, m.out.id, "again").out).toBe("started");
+    await settle();
+    created[0]!.finish();
+    await settle();
+  });
+
+  it("is not evicted by, nor counted in, maxIdleBackground", async () => {
+    writeConfig({ maxIdleBackground: 1, backgroundIdleTtlSec: 600 });
+    const created = installSessions();
+    const fp = await lead();
+    emitSpawn(fp);
+    emitSpawn(fp);
+    const bgId = await spawnBg(fp);
+    await tick();
+    created.forEach((c) => c.finish());
+    await tick();
+    expect(ofChannel(fp.emitted, "subagents:idle")).toHaveLength(3);
+    expect(ofChannel(fp.emitted, "subagents:disposed")).toEqual([]); // 1 non-managed idle + 2 managed under cap 1
+    const bg2 = await spawnBg(fp);
+    created[3]!.finish();
+    await tick();
+    expect(ofChannel(fp.emitted, "subagents:disposed")).toEqual([expect.objectContaining({ id: bgId, reason: "cap" })]);
+    expect(bg2).not.toBe(bgId);
+  });
+
+  it("its own idleTtlSec frees it with reason ttl", async () => {
+    vi.useFakeTimers();
+    const created = installSessions();
+    const fp = await lead();
+    const m = emitSpawn(fp, spawnFields({ managed: { owner: "o", keepAlive: true, idleTtlSec: 2 } }));
+    await settle();
+    created[0]!.finish();
+    await settle(1_900);
+    expect(ofChannel(fp.emitted, "subagents:disposed")).toEqual([]);
+    await settle(200);
+    expect(ofChannel(fp.emitted, "subagents:disposed")).toEqual([expect.objectContaining({ id: m.out.id, reason: "ttl" })]);
+  });
+
+  it("keepAlive false ends terminally with its run", async () => {
+    const created = installSessions();
+    const fp = await lead();
+    emitSpawn(fp, spawnFields({ managed: { owner: "o", keepAlive: false } }));
+    await tick();
+    created[0]!.finish();
+    await tick();
+    expect(ofChannel(fp.emitted, "subagents:idle")).toEqual([]);
+    expect(created[0]!.session.dispose).toHaveBeenCalled();
+  });
+
+  it("its own timeout_s stops it (stoppedBy timeout); backgroundTimeoutSec never applies", async () => {
+    vi.useFakeTimers();
+    writeConfig({ backgroundTimeoutSec: 60 });
+    const created = installSessions();
+    const fp = await lead();
+    emitSpawn(fp, spawnFields({ timeout_s: 5 }));
+    emitSpawn(fp, spawnFields());
+    await settle();
+    await settle(4_000);
+    expect(ofChannel(fp.emitted, "subagents:completed")).toEqual([]);
+    await settle(1_100);
+    const done = ofChannel(fp.emitted, "subagents:completed");
+    expect(done).toHaveLength(1);
+    expect(done[0].details).toMatchObject({ status: "stopped", stoppedBy: "timeout" });
+    await settle(90_000);
+    expect(ofChannel(fp.emitted, "subagents:completed")).toHaveLength(1); // the second child (no timeout_s) still runs
+    expect(created[1]!.session.abort).not.toHaveBeenCalled();
+    created[1]!.finish();
+    await settle();
+  });
+
+  it("subagents:stop frees an idle one (disposed cancel), stops a running one (no idle) and a queued one (no started)", async () => {
+    writeConfig({ maxConcurrent: 2 });
+    const created = installSessions();
+    const fp = await lead();
+    const idle = emitSpawn(fp);
+    const running = emitSpawn(fp);
+    const queued = emitSpawn(fp);
+    await tick();
+    created[0]!.finish();
+    await tick(); // idle frees its slot: the queued child starts
+    expect(created).toHaveLength(3);
+    const third = created[2]!;
+    // make a fresh queued one: slots are running(1) + third(1)
+    const queued2 = emitSpawn(fp);
+    expect(queued2.out.status).toBe("queued");
+    stop(fp, idle.out.agentId);
+    stop(fp, running.out.agentId);
+    stop(fp, queued2.out.agentId);
+    await tick();
+    expect(ofChannel(fp.emitted, "subagents:disposed")).toEqual([expect.objectContaining({ id: idle.out.id, reason: "cancel" })]);
+    const completed = ofChannel(fp.emitted, "subagents:completed");
+    const byId = (id: string) => completed.find((c) => c.agentId === id);
+    expect(byId(running.out.agentId).details).toMatchObject({ status: "stopped", stopReason: "running" });
+    expect(byId(queued2.out.agentId).details).toMatchObject({ status: "stopped", stopReason: "queued" });
+    expect(ofChannel(fp.emitted, "subagents:idle")).toHaveLength(1); // only the first one, before it was freed
+    expect(ofChannel(fp.emitted, "subagents:started").filter((s) => s.agentId === queued2.out.agentId)).toEqual([]);
+    expect(queued.out.agentId).toBeDefined();
+    third.finish();
+    await tick();
+  });
+
+  it("idleTtlSec 0 beats a global TTL of 1 for 24 h; stop of an unknown agentId emits nothing", async () => {
+    vi.useFakeTimers();
+    writeConfig({ backgroundIdleTtlSec: 1 });
+    const created = installSessions();
+    const fp = await lead();
+    const m = emitSpawn(fp, spawnFields({ managed: { owner: "o", keepAlive: true, idleTtlSec: 0 } }));
+    await settle();
+    created[0]!.finish();
+    await settle(24 * 3600 * 1000);
+    expect(ofChannel(fp.emitted, "subagents:disposed")).toEqual([]);
+    const before = fp.emitted.length;
+    stop(fp, "nope");
+    expect(fp.emitted.slice(before).map((e) => e.channel)).toEqual(["subagents:stop"]);
+    expect(await emitSteer(fp, m.out.id, "x").out).toBe("started");
+    await settle();
+    created[0]!.finish();
+    await settle();
+  });
+
+  it("a stopped idle child leaves no timer behind and never disposes twice (P5)", async () => {
+    vi.useFakeTimers();
+    const created = installSessions();
+    const fp = await lead();
+    const timersBefore = vi.getTimerCount();
+    const m = emitSpawn(fp, spawnFields({ managed: { owner: "o", keepAlive: true, idleTtlSec: 2_147_483 } }));
+    await settle();
+    created[0]!.finish();
+    await settle();
+    stop(fp, m.out.agentId);
+    await settle();
+    expect(ofChannel(fp.emitted, "subagents:disposed")).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(timersBefore);
+    await settle(2_147_483 * 1000);
+    expect(ofChannel(fp.emitted, "subagents:disposed")).toHaveLength(1);
   });
 });

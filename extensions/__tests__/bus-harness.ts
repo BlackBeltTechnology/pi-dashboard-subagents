@@ -18,7 +18,7 @@ import { invalidateSettingsCache } from "../settings.js";
 const hoisted = vi.hoisted(() => {
   const env = { agentDir: "", cwd: "" };
   const loaders: any[] = [];
-  const discovery = { skills: [] as unknown[] };
+  const discovery = { skills: [] as unknown[], errors: [] as Array<{ path: string; error: string }> };
   class MockResourceLoader {
     errors: Array<{ path: string; error: string }> = [];
     skills: unknown[] = [];
@@ -26,6 +26,7 @@ const hoisted = vi.hoisted(() => {
       loaders.push(this);
     }
     async reload(): Promise<void> {
+      this.errors.push(...discovery.errors);
       const factories = (this.opts.extensionFactories ?? []) as Array<unknown>;
       factories.forEach((f, i) => {
         const fn = typeof f === "function" ? f : (f as { factory: () => void }).factory;
@@ -91,6 +92,7 @@ export function setupDirs(): void {
   env.cwd = realpathSync(mkdtempSync(join(tmpdir(), "pi-bus-cwd-")));
   loaders.length = 0;
   discovery.skills = [];
+  discovery.errors = [];
   invalidateSettingsCache();
 }
 
