@@ -46,6 +46,11 @@ export const SUBAGENT_CHANNELS = {
   mailDropped: "subagents:mail_dropped",
   wait: "subagents:wait",
   push: "subagents:push",
+  // Bus request channels for in-process extensions. See change: add-agent-teams-bus-api.
+  capabilities: "subagents:capabilities",
+  spawn: "subagents:spawn",
+  steerRequest: "subagents:steer_request",
+  interruptRequest: "subagents:interrupt_request",
 } as const;
 
 // ─── Payload types ───────────────────────────────────────────────────────
@@ -64,6 +69,8 @@ export interface SpawnArgs {
 export interface BeforeSpawnPayload {
   readonly args: Readonly<SpawnArgs>;
   readonly background: boolean;
+  /** Set for `subagents:spawn` bus spawns: veto only, `patch` is ignored. See change: add-agent-teams-bus-api. */
+  readonly managed?: { readonly owner: string };
   veto?: boolean;
   reason?: string;
   patch?: { prompt?: string; model?: string; description?: string };
@@ -148,12 +155,17 @@ export interface IdleEvent {
   id: string;
   agentId: string;
   run: number;
+  /** Set when an interrupt parked the child (no completed outcome for a cancelled continue). See change: add-agent-teams-bus-api. */
+  aborted?: boolean;
 }
 /** `subagents:disposed`: an idle session was freed. */
 export interface DisposedEvent {
   id: string;
   agentId: string;
-  reason: "ttl" | "cap" | "cancel" | "shutdown";
+  /** `timeout` only for a managed child stopped by its own run timer while settling. See change: add-agent-teams-bus-api. */
+  reason: "ttl" | "cap" | "cancel" | "shutdown" | "timeout";
+  /** Undelivered steer messages a stop discarded (only when > 0). */
+  discardedMessages?: number;
 }
 /** `subagents:mail`: a mailbox entry was posted. */
 export interface MailEvent {
@@ -184,6 +196,120 @@ export interface PushEvent {
   triggerTurn: boolean;
 }
 
+// ─── Bus request API (add-agent-teams-bus-api) ───────────────────────────
+// Consumer envelopes: capabilities `{ out? }`, spawn `{ request, out? }`, steer
+// `{ id, message, mode?, out? }`, interrupt `{ id, out? }`.
+
+/** `subagents:failed` `reason` for a run that failed before its first prompt. */
+export type SubagentFailReason = "extension_load_failed" | "skills_override_failed";
+
+/** Features of `subagents:capabilities`; empty when background is off. */
+export type SubagentsFeature = "spawn" | "steer" | "managed" | "loader" | "loader_skills" | "interrupt" | "cwd_scope";
+
+/** Refusal every bus request can answer. */
+export interface BusRefusal<R extends string = string> {
+  ok: false;
+  reason: R;
+  message: string;
+  /** Offending request field for `invalid` (a path relative to `request` for spawn). */
+  field?: string;
+}
+
+export type BusInternalError = BusRefusal<"internal_error">;
+
+/** `subagents:capabilities` answer. */
+export interface CapabilitiesReply {
+  apiVersion: number;
+  features: SubagentsFeature[];
+  limits: {
+    maxConcurrent: number;
+    maxBackgroundPending: number;
+    maxIdleBackground: number;
+    cwdScope: "repo" | "any";
+  };
+}
+
+/** `subagents:capabilities` query. */
+export interface CapabilitiesQuery {
+  out?: CapabilitiesReply | BusInternalError;
+}
+
+/** Whitelisted loader options of a bus spawn. */
+export interface SpawnLoaderOptions {
+  extensionFactories?: Array<((pi: ExtensionAPI) => void | Promise<void>) | { name: string; factory: (pi: ExtensionAPI) => void | Promise<void> }>;
+  noExtensions?: boolean;
+  noContextFiles?: boolean;
+  appendSystemPrompt?: string[];
+  additionalSkillPaths?: string[];
+  skillsOverride?: (base: { skills: unknown[]; diagnostics: unknown[] }) => { skills: unknown[]; diagnostics: unknown[] };
+  noSkills?: boolean;
+}
+
+/** Managed marker of a bus spawn. */
+export interface ManagedOptions {
+  owner: string;
+  keepAlive?: boolean;
+  idleTtlSec?: number;
+}
+
+/** Spawn fields, all under `SpawnRequest.request`. */
+export interface SpawnRequestFields {
+  subagent_type: string;
+  description: string;
+  prompt: string;
+  managed: ManagedOptions;
+  model?: string;
+  cwd?: string;
+  cwdScope?: "repo" | "any";
+  inline?: boolean;
+  isolated?: boolean;
+  tools?: string[];
+  ask?: false;
+  timeout_s?: number;
+  loader?: SpawnLoaderOptions;
+}
+
+export type SpawnFailReason =
+  | "no_context"
+  | "cap"
+  | "cwd_not_found"
+  | "cwd_not_dir"
+  | "cwd_out_of_scope"
+  | "vetoed"
+  | "unsupported"
+  | "invalid"
+  | "internal_error";
+
+export type SpawnReply =
+  | { ok: true; id: string; agentId: string; status: "queued" | "running"; queuePosition?: number }
+  | BusRefusal<SpawnFailReason>;
+
+/** `subagents:spawn` request. */
+export interface SpawnRequest {
+  request: SpawnRequestFields;
+  out?: SpawnReply;
+}
+
+export type SteerOutcome = "queued" | "started" | "not_started" | "not_alive" | "not_found";
+export type SteerReply = SteerOutcome | BusRefusal<"invalid" | "internal_error">;
+
+/** `subagents:steer_request`: continue an idle managed child or steer a running one. */
+export interface SteerRequest {
+  id: string;
+  message: string;
+  mode?: "steer" | "followUp";
+  out?: Promise<SteerReply>;
+}
+
+export type InterruptOutcome = "interrupted" | "not_running" | "not_alive" | "not_found";
+export type InterruptReply = InterruptOutcome | BusRefusal<"invalid" | "internal_error">;
+
+/** `subagents:interrupt_request` (feature `interrupt`). */
+export interface InterruptRequest {
+  id: string;
+  out?: Promise<InterruptReply>;
+}
+
 /** Payload shape per observable channel, for {@link onSubagentEvent}. */
 export interface SubagentEventMap {
   "subagents:created": { id: string; type: string; description: string; details: import("./events.js").AgentDetails };
@@ -197,6 +323,8 @@ export interface SubagentEventMap {
     tokens: import("./events.js").TokenUsage;
     toolUses: number;
     details: import("./events.js").AgentDetails;
+    /** Undelivered steer messages a stop discarded (only when > 0). See change: add-agent-teams-bus-api. */
+    discardedMessages?: number;
   };
   "subagents:failed": {
     id: string;
@@ -204,6 +332,8 @@ export interface SubagentEventMap {
     durationMs: number;
     toolUses?: number;
     details: import("./events.js").AgentDetails;
+    /** Set when the run failed before its first prompt for a bus-spawn reason. */
+    reason?: SubagentFailReason;
   };
   "subagents:result_read": ResultReadEvent;
   "subagents:retry": import("./events.js").SubagentRetryEvent;
@@ -222,6 +352,10 @@ export interface SubagentEventMap {
   "subagents:mail_dropped": MailDroppedEvent;
   "subagents:wait": WaitEvent;
   "subagents:push": PushEvent;
+  "subagents:capabilities": CapabilitiesQuery;
+  "subagents:spawn": SpawnRequest;
+  "subagents:steer_request": SteerRequest;
+  "subagents:interrupt_request": InterruptRequest;
 }
 
 // ─── Bus access ──────────────────────────────────────────────────────────
@@ -263,8 +397,13 @@ export function runBeforeSpawn(
   pi: ExtensionAPI,
   args: SpawnArgs,
   background: boolean,
+  managed?: { owner: string },
 ): { veto: true; reason: string } | { veto: false; args: SpawnArgs } {
-  const payload: BeforeSpawnPayload = { args: Object.freeze({ ...args }), background };
+  const payload: BeforeSpawnPayload = {
+    args: Object.freeze({ ...args }),
+    background,
+    ...(managed ? { managed: Object.freeze({ owner: managed.owner }) } : {}),
+  };
   emitMutable(pi, SUBAGENT_CHANNELS.beforeSpawn, payload);
   // Snapshot now: later writes are ignored.
   const veto = payload.veto === true;
@@ -272,7 +411,9 @@ export function runBeforeSpawn(
   const patch = payload.patch && typeof payload.patch === "object" ? { ...payload.patch } : undefined;
   if (veto) return { veto: true, reason: reason ?? "vetoed by a plugin" };
   const next: SpawnArgs = { ...args };
-  if (patch) {
+  // Managed (bus) spawns are veto-only: a patched prompt or model would let a
+  // third plugin rewrite a teammate's identity. See change: add-agent-teams-bus-api (D8).
+  if (patch && !managed) {
     if (typeof patch.prompt === "string") next.prompt = patch.prompt;
     if (typeof patch.description === "string") next.description = patch.description;
     if (typeof patch.model === "string") next.model = patch.model;

@@ -59,6 +59,14 @@ export interface BackgroundRecord {
   readonly description: string;
   /** Resolved working directory of the subagent. See change: add-subagent-orchestration. */
   readonly cwd?: string;
+  /**
+   * Set for children spawned over the bus (`subagents:spawn`): owned by `owner`, invisible to the lead model
+   * (no mailbox, no push, outside the caps and default `AgentControl` coverage). `keepAlive` is fixed at spawn.
+   * See change: add-agent-teams-bus-api.
+   */
+  readonly managed?: { readonly owner: string; readonly keepAlive: boolean; readonly idleTtlSec?: number };
+  /** Steer messages accepted while the run settled (managed keep-alive only), delivered once, in order. */
+  inbox?: string[];
   readonly createdAt: number;
   status: BackgroundStatus;
   /** Current run number, 1-based; `AgentSteer` on an idle record starts the next. */
@@ -113,7 +121,17 @@ export interface BackgroundRegistryOptions {
 
 export interface BackgroundRegistry {
   /** Register a new background subagent (status `queued`). */
-  create(init: { agentId: string; subagentType: string; description: string; cwd?: string }): BackgroundRecord;
+  create(init: {
+    agentId: string;
+    subagentType: string;
+    description: string;
+    cwd?: string;
+    managed?: BackgroundRecord["managed"];
+    /** A pre-minted short id (from {@link BackgroundRegistry.mintId}). */
+    id?: string;
+  }): BackgroundRecord;
+  /** Mint a fresh short id, re-drawn while it is in use here or `taken` says so (bus spawns). */
+  mintId(taken?: (id: string) => boolean): string;
   /** `onUpdate` sink for the run: tracks status and the latest snapshot. */
   sink(record: BackgroundRecord): (update: { details?: AgentDetails }) => void;
   /** Mark the run as holding a slot. */
@@ -128,6 +146,11 @@ export interface BackgroundRegistry {
   finish(record: BackgroundRecord, result: RunResultLike, opts?: { idle?: boolean }): boolean;
   /** Start the next run of an idle record (`run` + 1). */
   startRun(record: BackgroundRecord, status: "queued" | "running"): void;
+  /**
+   * A continue was cancelled before its run started: back to `idle`, KEEPING the run number `startRun` drew, so
+   * every `subagents:idle` of a child carries a strictly greater `run`. See change: add-agent-teams-bus-api.
+   */
+  cancelRun(record: BackgroundRecord): void;
   /** Idle → its last run's status. False when not idle. */
   dispose(record: BackgroundRecord): boolean;
   /** Idle records, oldest first. */
@@ -163,15 +186,16 @@ export function createBackgroundRegistry(opts: BackgroundRegistryOptions = {}): 
     }
   }
 
-  function newId(): string {
+  function newId(taken?: (id: string) => boolean): string {
+    const free = (id: string): boolean => !byId.has(id) && !taken?.(id);
     for (let i = 0; i < 64; i++) {
       const id = `${BACKGROUND_ID_PREFIX}${randomHex()}`;
-      if (!byId.has(id)) return id;
+      if (free(id)) return id;
     }
     // Pathological collision run (or a stuck test source): widen the id.
     let id: string;
     do id = `${BACKGROUND_ID_PREFIX}${randomBytes(6).toString("hex")}`;
-    while (byId.has(id));
+    while (!free(id));
     return id;
   }
 
@@ -186,13 +210,18 @@ export function createBackgroundRegistry(opts: BackgroundRegistryOptions = {}): 
   }
 
   return {
-    create({ agentId, subagentType, description, cwd }) {
+    mintId(taken) {
+      return newId(taken);
+    },
+
+    create({ agentId, subagentType, description, cwd, managed, id }) {
       const record: BackgroundRecord = {
-        id: newId(),
+        id: id ?? newId(),
         agentId,
         subagentType,
         description,
         ...(cwd !== undefined ? { cwd } : {}),
+        ...(managed ? { managed } : {}),
         createdAt: now(),
         status: "queued",
         run: 1,
@@ -258,6 +287,12 @@ export function createBackgroundRegistry(opts: BackgroundRegistryOptions = {}): 
       changed(record);
     },
 
+    cancelRun(record) {
+      if (record.status !== "queued" && record.status !== "running") return;
+      record.status = "idle";
+      changed(record);
+    },
+
     dispose(record) {
       if (record.status !== "idle" || !record.result) return false;
       record.status = record.result.status;
@@ -292,6 +327,8 @@ export function createBackgroundRegistry(opts: BackgroundRegistryOptions = {}): 
     counts() {
       const c: BackgroundCounts = { running: 0, queued: 0, idle: 0, finishedUnread: 0 };
       for (const r of byId.values()) {
+        // Managed children are the owner's business, never the lead model's.
+        if (r.managed) continue;
         if (r.status === "running") c.running++;
         else if (r.status === "queued") c.queued++;
         else if (r.status === "idle") {

@@ -95,7 +95,20 @@ import { AGENT_CONTROL_TOOL_NAME, makeAgentControlTool } from "./agent-control.j
 
 import { createOrchestrator, type Orchestrator } from "./orchestration.js";
 
-import { type GetQueryPayload, type ListQueryPayload, onGuarded, runBeforeSpawn, runBeforeStore, SUBAGENT_CHANNELS } from "./hooks.js";
+import {
+  type GetQueryPayload,
+  type ListQueryPayload,
+  onGuarded,
+  runBeforeSpawn,
+  runBeforeStore,
+  SUBAGENT_CHANNELS,
+  type SpawnLoaderOptions,
+  type SpawnReply,
+  type SpawnRequestFields,
+  type SubagentFailReason,
+} from "./hooks.js";
+
+import { type BusApi, createOwnerOps, isManagedIdTaken, registerBusApi } from "./bus-api.js";
 
 // ─── Tool name (also used to exclude self from subagent tool set) ────────
 
@@ -555,19 +568,67 @@ export function createProgressEmitter(
  * Skills, prompt templates and themes are not read by a headless child, so
  * they are skipped — same tool surface, ~350 MB less RSS at n=7.
  */
-async function createChildLoader(cwd: string, settingsManager: SettingsManager): Promise<DefaultResourceLoader> {
+async function createChildLoader(
+  cwd: string,
+  settingsManager: SettingsManager,
+  options?: SpawnLoaderOptions,
+  fault?: LoaderFault,
+): Promise<DefaultResourceLoader> {
   const loader = new DefaultResourceLoader({
     cwd,
     agentDir: getAgentDir(),
     // Trust decided per child (D3): without this pi assumes a trusted project.
     settingsManager,
-    noSkills: true,
+    noSkills: options?.noSkills ?? true,
     noPromptTemplates: true,
     noThemes: true,
+    // Whitelisted per-spawn options of a bus spawn, after the fixed ones. `extensionsOverride` stays ours:
+    // settlement stripping guards `prompt()` from hanging. See change: add-agent-teams-bus-api (D4).
+    ...(options?.noExtensions !== undefined ? { noExtensions: options.noExtensions } : {}),
+    ...(options?.noContextFiles !== undefined ? { noContextFiles: options.noContextFiles } : {}),
+    ...(options?.appendSystemPrompt ? { appendSystemPrompt: options.appendSystemPrompt } : {}),
+    ...(options?.additionalSkillPaths ? { additionalSkillPaths: options.additionalSkillPaths } : {}),
+    ...(options?.extensionFactories ? { extensionFactories: options.extensionFactories as never } : {}),
+    ...(options?.skillsOverride ? { skillsOverride: boundedSkillsOverride(options.skillsOverride, fault) as never } : {}),
     extensionsOverride: stripChildSettlementHandlers,
   });
   await loader.reload();
   return loader;
+}
+
+/** A fault a wrapped `loader.skillsOverride` recorded; checked right after the loader loads. */
+export interface LoaderFault {
+  skillsOverride?: string;
+}
+
+/** Most skills a caller's `skillsOverride` may return (D13). */
+export const MAX_OVERRIDE_SKILLS = 256;
+
+/**
+ * Wrap a caller's `skillsOverride`: a throw, a malformed result or more than {@link MAX_OVERRIDE_SKILLS} skills is
+ * recorded and pi's `base` returned unchanged, so the loader itself never throws on our account.
+ */
+function boundedSkillsOverride(
+  fn: NonNullable<SpawnLoaderOptions["skillsOverride"]>,
+  fault: LoaderFault | undefined,
+): (base: { skills: unknown[]; diagnostics: unknown[] }) => { skills: unknown[]; diagnostics: unknown[] } {
+  return (base) => {
+    try {
+      const out = fn(base) as { skills?: unknown; diagnostics?: unknown } | undefined;
+      if (!out || !Array.isArray(out.skills) || !Array.isArray(out.diagnostics)) {
+        if (fault) fault.skillsOverride = "skillsOverride returned no { skills, diagnostics } arrays";
+        return base;
+      }
+      if (out.skills.length > MAX_OVERRIDE_SKILLS) {
+        if (fault) fault.skillsOverride = `skillsOverride returned ${out.skills.length} skills (at most ${MAX_OVERRIDE_SKILLS})`;
+        return base;
+      }
+      return out as { skills: unknown[]; diagnostics: unknown[] };
+    } catch (err) {
+      if (fault) fault.skillsOverride = `skillsOverride threw: ${err instanceof Error ? err.message : String(err)}`;
+      return base;
+    }
+  };
 }
 
 /**
@@ -866,6 +927,12 @@ export interface AgentControl {
   phase(): AgentPhase;
   /** Request a stop; false when the run already has an end reason. */
   stop(by: StopSource): boolean;
+  /** Bus phase (managed children). A requested stop reads `terminal`. See change: add-agent-teams-bus-api. */
+  busPhase?(): BusPhase;
+  /** Interrupt by bus phase; never a stop. */
+  interrupt?(): "interrupted" | "not_running" | "not_alive";
+  /** Add a message to the pending continue; false when none is pending. */
+  appendPending?(message: string): boolean;
 }
 
 export interface AgentControlRegistry {
@@ -880,6 +947,8 @@ export interface AgentControlRegistry {
   size(): number;
   /** Whether `agentId` is a registered run of this activation. */
   has(agentId: string): boolean;
+  /** The control of a registered run. */
+  get(agentId: string): AgentControl | undefined;
 }
 
 export function createAgentControlRegistry(): AgentControlRegistry {
@@ -910,6 +979,9 @@ export function createAgentControlRegistry(): AgentControlRegistry {
     },
     has(agentId) {
       return controls.has(agentId);
+    },
+    get(agentId) {
+      return controls.get(agentId);
     },
   };
 }
@@ -1513,6 +1585,7 @@ function makeAgentTool(
   controls?: AgentControlRegistry,
   background?: BackgroundRegistry,
   orchestrator?: Orchestrator,
+  onContext?: (ctx: ExtensionContext) => void,
 ) {
   return defineTool({
     name: AGENT_TOOL_NAME,
@@ -1537,6 +1610,7 @@ function makeAgentTool(
     ): Promise<AgentToolResult<AgentDetails>> {
       // pi validates against the schema above; the property map is untyped
       // because its keys depend on activation settings.
+      onContext?.(ctx);
       const raw = rawParams as unknown as AgentToolArgs;
       const wantsBackground = background !== undefined && raw.run_in_background === true;
       // `cwd` is model input: resolve + scope-check before any hook, record,
@@ -1579,13 +1653,22 @@ function effectiveTimeoutSec(perCall: unknown): number {
   return getBackgroundTimeoutSec();
 }
 
+/** Options of {@link startBackgroundRun} beyond the tool args (bus spawns). See change: add-agent-teams-bus-api. */
+export interface BackgroundRunExtras {
+  /** Marks the record managed by `owner`; its own `timeout_s` is its only run-time limit. */
+  managed?: NonNullable<BackgroundRecord["managed"]>;
+  /** Pre-minted short id (bus spawns re-draw against `managedIds` and tombstones). */
+  id?: string;
+  /** Per-spawn run options (`inline`, `isolated`, `tools`, `loader`). */
+  options?: Pick<RunAgentOptions, "inline" | "isolated" | "tools" | "loader">;
+}
+
 /**
- * Background branch of `Agent.execute` (design D1, D8): check the pending
- * cap, register a record, start `runAgentTool` unawaited with no parent
- * signal, and return the short id at once. Every `subagents:*` event still
- * fires exactly as for a foreground run.
+ * Record wiring + unawaited run of a background subagent, shared by `Agent` (`run_in_background`) and
+ * `subagents:spawn`. Returns once the run announced itself (`runAgentTool` registers the record and emits
+ * `subagents:created` synchronously, then awaits its slot). See change: add-agent-teams-bus-api (D3).
  */
-function spawnInBackground(
+export function startBackgroundRun(
   pi: ExtensionAPI,
   registry: BackgroundRegistry,
   controls: AgentControlRegistry | undefined,
@@ -1593,28 +1676,14 @@ function spawnInBackground(
   ctx: ExtensionContext,
   toolCallId: string,
   cwd: string,
-  orchestrator?: Orchestrator,
-): AgentToolResultWithError<BackgroundSpawnDetails> {
-  const cap = getMaxBackgroundPending();
-  const outstanding = registry.outstanding();
-  if (cap > 0 && outstanding.length >= cap) {
-    const ids = outstanding.map((r) => r.id);
-    return {
-      content: [
-        {
-          type: "text",
-          text:
-            `Background limit reached: ${outstanding.length} of ${cap} background subagents are still queued or running ` +
-            `(${ids.join(", ")}). Wait for them with AgentControl({ action: "wait", ids, until: "any" }) or stop some with AgentControl({ action: "cancel", ids }).`,
-        },
-      ],
-      details: { background: true, status: "rejected", counts: registry.counts(), outstanding: ids },
-      isError: true,
-    };
-  }
-
+  orchestrator: Orchestrator | undefined,
+  extra: BackgroundRunExtras = {},
+): { record: BackgroundRecord; status: BackgroundStatus; queuePosition?: number } {
+  const managed = extra.managed;
   let record: BackgroundRecord | undefined;
   let sink: ((update: { details?: AgentDetails }) => void) | undefined;
+  /** Set when a managed run's stop landed while it settled: the run ends unparked (`subagents:disposed`). */
+  let settleStop: { reason: DisposeReason; discarded: number } | undefined;
   // No parent signal: interrupting the parent turn must not stop background
   // work. AgentControl cancel, subagents:stop, the timeout and shutdown do (D1).
   const run = runAgentTool(
@@ -1628,7 +1697,8 @@ function spawnInBackground(
     controls,
     {
       background: true,
-      timeoutMs: effectiveTimeoutSec(params.timeout_s) * 1000,
+      // A managed child uses only its own `timeout_s`, never `backgroundTimeoutSec`.
+      timeoutMs: (managed ? (typeof params.timeout_s === "number" ? params.timeout_s : 0) : effectiveTimeoutSec(params.timeout_s)) * 1000,
       backgroundId: () => record?.id,
       onAgentId: (agentId) => {
         record = registry.create({
@@ -1636,6 +1706,8 @@ function spawnInBackground(
           subagentType: params.subagent_type,
           description: params.description,
           cwd,
+          ...(managed ? { managed } : {}),
+          ...(extra.id !== undefined ? { id: extra.id } : {}),
         });
         sink = registry.sink(record);
       },
@@ -1645,25 +1717,57 @@ function spawnInBackground(
       onRunning: () => {
         if (record) registry.markRunning(record);
       },
-      // Idle keep-alive between runs (design D5).
-      keepAlive: () => orchestrator !== undefined && getBackgroundIdleTtlSec() > 0 && getMaxIdleBackground() > 0,
-      onIdle: (res, handle) => {
-        if (record) orchestrator?.runEnded(record, res as RunResultLike, handle);
+      // Idle keep-alive between runs (design D5); a managed child decides for itself.
+      keepAlive: () =>
+        managed
+          ? managed.keepAlive
+          : orchestrator !== undefined && getBackgroundIdleTtlSec() > 0 && getMaxIdleBackground() > 0,
+      onIdle: (res, handle, info) => {
+        if (!record || !orchestrator) return;
+        if (info?.reparked) orchestrator.reparked(record, handle);
+        else orchestrator.runEnded(record, res as RunResultLike, handle, { aborted: info?.aborted === true });
       },
       onIdleDisposed: (reason) => {
         if (record) orchestrator?.idleDisposed(record, reason);
       },
+      ...(managed
+        ? {
+            managed: true,
+            inbox: {
+              prepend: (messages: string[]) => {
+                if (record) record.inbox = [...messages, ...(record.inbox ?? [])];
+              },
+              discard: () => {
+                const n = record?.inbox?.length ?? 0;
+                if (record) record.inbox = [];
+                return n;
+              },
+            },
+            onContinueCancelled: () => {
+              if (record) registry.cancelRun(record);
+            },
+            onSettleStopped: (reason: DisposeReason, discarded: number) => {
+              settleStop = { reason, discarded };
+            },
+          }
+        : {}),
+      ...(extra.options ?? {}),
       ...(orchestrator
         ? {
-            ask: (question: string) => {
-              const rec = record!;
-              const { questionId, answer } = orchestrator.ask(rec, question);
-              return { questionId, answer, cancel: () => orchestrator.cancelAsks(rec) };
-            },
-            onSlot: (action, queuePosition) => {
+            // Managed children never ask: an `ask_parent` question would post a mailbox entry they do not have.
+            ...(managed
+              ? {}
+              : {
+                  ask: (question: string) => {
+                    const rec = record!;
+                    const { questionId, answer } = orchestrator.ask(rec, question);
+                    return { questionId, answer, cancel: () => orchestrator.cancelAsks(rec) };
+                  },
+                }),
+            onSlot: (action: "released" | "reacquire_queued" | "reacquired", queuePosition?: number) => {
               if (record) orchestrator.slot(record, action, queuePosition);
             },
-            onSession: (live) => {
+            onSession: (live: LiveSession) => {
               if (record) orchestrator.attachSession(record, live);
             },
           }
@@ -1674,7 +1778,7 @@ function spawnInBackground(
   // (it first awaits at the spawn slot), so `record` is set here.
   const rec = record!;
   const ended = (res: RunResultLike): void => {
-    if (orchestrator) orchestrator.runEnded(rec, res);
+    if (orchestrator) orchestrator.runEnded(rec, res, undefined, settleStop ? { settleStop } : undefined);
     else registry.finish(rec, res);
   };
   run.then(
@@ -1693,7 +1797,45 @@ function spawnInBackground(
   // granted at once and the run is about to start.
   const queuePosition = rec.latest?.status === "queued" ? rec.latest.queuePosition : undefined;
   if (queuePosition === undefined) registry.markRunning(rec);
-  const status = rec.status;
+  return { record: rec, status: rec.status, ...(queuePosition !== undefined ? { queuePosition } : {}) };
+}
+
+/**
+ * Background branch of `Agent.execute` (design D1, D8): check the pending
+ * cap, register a record, start `runAgentTool` unawaited with no parent
+ * signal, and return the short id at once. Every `subagents:*` event still
+ * fires exactly as for a foreground run.
+ */
+function spawnInBackground(
+  pi: ExtensionAPI,
+  registry: BackgroundRegistry,
+  controls: AgentControlRegistry | undefined,
+  params: AgentToolArgs,
+  ctx: ExtensionContext,
+  toolCallId: string,
+  cwd: string,
+  orchestrator?: Orchestrator,
+): AgentToolResultWithError<BackgroundSpawnDetails> {
+  const cap = getMaxBackgroundPending();
+  // Managed children are the owner's business: outside the pending cap.
+  const outstanding = registry.outstanding().filter((r) => !r.managed);
+  if (cap > 0 && outstanding.length >= cap) {
+    const ids = outstanding.map((r) => r.id);
+    return {
+      content: [
+        {
+          type: "text",
+          text:
+            `Background limit reached: ${outstanding.length} of ${cap} background subagents are still queued or running ` +
+            `(${ids.join(", ")}). Wait for them with AgentControl({ action: "wait", ids, until: "any" }) or stop some with AgentControl({ action: "cancel", ids }).`,
+        },
+      ],
+      details: { background: true, status: "rejected", counts: registry.counts(), outstanding: ids },
+      isError: true,
+    };
+  }
+
+  const { record: rec, status, queuePosition } = startBackgroundRun(pi, registry, controls, params, ctx, toolCallId, cwd, orchestrator);
   const counts = registry.counts();
   const where = status === "queued" ? `queued #${queuePosition}` : "running";
   return {
@@ -1751,8 +1893,15 @@ export interface RunAgentOptions {
    * See change: add-subagent-orchestration (D5).
    */
   keepAlive?: () => boolean;
-  /** A run ended and the session is parked idle; `handle` continues or frees it. */
-  onIdle?: (result: AgentToolResultWithError<AgentDetails>, handle: IdleHandle) => void;
+  /**
+   * A run ended and the session is parked idle; `handle` continues or frees it. `info.aborted` = an interrupt ended
+   * the run or cancelled a pending continue; `info.reparked` = no run ended (a cancelled continue re-parked).
+   */
+  onIdle?: (
+    result: AgentToolResultWithError<AgentDetails>,
+    handle: InternalIdleHandle,
+    info?: { aborted?: boolean; reparked?: boolean },
+  ) => void;
   /** The idle session was freed. Runs before `runAgentTool` resolves. */
   onIdleDisposed?: (reason: DisposeReason) => void;
   /**
@@ -1764,6 +1913,23 @@ export interface RunAgentOptions {
   onSlot?: (action: "released" | "reacquire_queued" | "reacquired", queuePosition?: number) => void;
   /** The live session, for `steer` / `followUp` while running. */
   onSession?: (live: LiveSession) => void;
+  /**
+   * Bus spawn options (change: add-agent-teams-bus-api). `inline` skips the agent `.md` lookup; `isolated` decides
+   * context inheritance regardless of `exposeInheritanceInTool`; `tools` is the active-tool allowlist (an empty
+   * list means no tools); `loader` is the whitelisted resource-loader subset.
+   */
+  inline?: boolean;
+  isolated?: boolean;
+  tools?: readonly string[];
+  loader?: SpawnLoaderOptions;
+  /** A managed (bus-spawned) child: per-record keep-alive, settling-stop and discard rules. */
+  managed?: boolean;
+  /** Messages accepted while a keep-alive run settled; the run puts, drops and counts them. */
+  inbox?: { prepend(messages: string[]): void; discard(): number };
+  /** A cancelled pending continue returned the record to `idle` (keeps the run number it drew). */
+  onContinueCancelled?: () => void;
+  /** A stop landed while a managed run settled: it ends unparked; `discarded` messages were dropped. */
+  onSettleStopped?: (reason: DisposeReason, discarded: number) => void;
 }
 
 /** Steering surface of a running background subagent. */
@@ -1773,7 +1939,7 @@ export interface LiveSession {
 }
 
 /** Why an idle background subagent was freed. See change: add-subagent-orchestration. */
-export type DisposeReason = "ttl" | "cap" | "cancel" | "shutdown";
+export type DisposeReason = "ttl" | "cap" | "cancel" | "shutdown" | "timeout";
 
 /** Control over a background subagent parked `idle` between runs. */
 export interface IdleHandle {
@@ -1782,6 +1948,23 @@ export interface IdleHandle {
   /** Free the session. Idempotent. */
   dispose(reason: DisposeReason): void;
 }
+
+/** A continue accepted but not yet running. See change: add-agent-teams-bus-api (D7). */
+export interface PendingContinue {
+  status: "started" | "queued";
+  /** Add a message to the continue (joined at slot grant). */
+  append(message: string): void;
+  /** Withdraw the slot request; the run returns to `idle` with its messages back in the inbox. */
+  cancel(): void;
+}
+
+/** The handle the orchestrator sees: `IdleHandle` plus the inbox-aware continue. */
+export interface InternalIdleHandle extends IdleHandle {
+  continueWithMessages(messages: string[]): PendingContinue;
+}
+
+/** One bus phase per run (design D7). */
+export type BusPhase = "queued" | "prompting" | "settling" | "idle" | "pending-slot" | "terminal";
 
 /** Warned-once latch for {@link getParentModelRuntime}. */
 let warnedMissingRuntime = false;
@@ -1842,7 +2025,16 @@ export async function runAgentTool(
   if (signal?.aborted) onParentAbort();
   else signal?.addEventListener("abort", onParentAbort, { once: true });
   /** Set while a finished background run is parked `idle` (design D5). */
-  let idleHandle: IdleHandle | undefined;
+  let idleHandle: InternalIdleHandle | undefined;
+  // ── Bus phase (managed children, change: add-agent-teams-bus-api D7) ──
+  // Its own variable: never derived from `phase`, because a continue awaiting its slot sets `phase = "queued"`.
+  let busPhaseVar: BusPhase = "queued";
+  /** A continue accepted but not yet running: its messages, joined at slot grant. */
+  let pendingContinue: { messages: string[]; cancelled: boolean; cancel(): void } | undefined;
+  /** Set by an interrupt while `prompting`; cleared at each run start. */
+  let interrupted = false;
+  /** `session.prompt` was called for this run (an `abort()` before that is a no-op in pi). */
+  let promptSent = false;
   const requestStop = (by: StopSource): boolean => {
     if (phase === "idle") {
       // Stopping an idle subagent frees its session; its last result stands.
@@ -1854,11 +2046,38 @@ export async function runAgentTool(
     ctrl.abort();
     return true;
   };
-  const unregister = controls?.register(agentId, { phase: () => phase, stop: requestStop });
+  const busPhaseNow = (): BusPhase => (endReason !== undefined && busPhaseVar !== "idle" ? "terminal" : busPhaseVar);
+  const unregister = controls?.register(agentId, {
+    phase: () => phase,
+    stop: requestStop,
+    busPhase: busPhaseNow,
+    appendPending: (message) => {
+      if (!pendingContinue) return false;
+      pendingContinue.messages.push(message);
+      return true;
+    },
+    interrupt: () => {
+      const bp = busPhaseNow();
+      if (bp === "prompting") {
+        // Not a stop: `ctrl` stays untouched. Before the prompt is sent the flag decides (pi's abort is a no-op
+        // without a run); inside `session.prompt` a first `agent_start` re-aborts (see the subscriber).
+        interrupted = true;
+        if (promptSent) void session?.abort();
+        return "interrupted";
+      }
+      if (bp === "pending-slot") {
+        if (!pendingContinue || pendingContinue.cancelled) return "not_running";
+        pendingContinue.cancel();
+        return "interrupted";
+      }
+      return bp === "terminal" ? "not_alive" : "not_running";
+    },
+  });
   let runTimer: ReturnType<typeof setTimeout> | undefined;
   /** Detach from the parent + registry. Idempotent; runs on every exit path. */
   function releaseControl(): void {
     phase = "terminal";
+    busPhaseVar = "terminal";
     if (runTimer) clearTimeout(runTimer);
     runTimer = undefined;
     signal?.removeEventListener("abort", onParentAbort);
@@ -1875,7 +2094,8 @@ export async function runAgentTool(
   } catch {
     // Discovery unavailable — resolve without tier 4 (undefined → empty Map).
   }
-  const resolvedMd = resolveAgentMdPath(args.subagent_type, cwd, BUNDLED_AGENTS_DIR, pkgIndex);
+  // `inline` (bus spawns): the type is a label only, so a stray `.md` can never inject a prompt, model or tools.
+  const resolvedMd = runOpts.inline ? undefined : resolveAgentMdPath(args.subagent_type, cwd, BUNDLED_AGENTS_DIR, pkgIndex);
   const agentMdPath = resolvedMd?.path;
   const agentMdSource = resolvedMd?.source;
   const agentMdPkg = resolvedMd?.pkg;
@@ -2032,6 +2252,7 @@ export async function runAgentTool(
     status: "aborted" | "error",
     message: string,
     resultText: string,
+    reason?: SubagentFailReason,
   ): AgentToolResultWithError<AgentDetails> {
     const details = snapshotDetails(status, message);
     const text = storeText(status, resultText);
@@ -2041,6 +2262,7 @@ export async function runAgentTool(
       durationMs: Date.now() - startedAt,
       toolUses,
       details,
+      ...(reason ? { reason } : {}),
     });
     pushTerminalUpdate(details);
     const bounded = boundToolResult(text, details, limits);
@@ -2063,6 +2285,8 @@ export async function runAgentTool(
           : "Subagent stopped by user.",
     );
     const details: AgentDetails = { ...snapshotDetails("stopped"), stopReason: stopPhase, stoppedBy };
+    // A stop discards undelivered steer messages (a pending continue's and the inbox) and counts them.
+    const discarded = runOpts.managed ? (pendingContinue?.messages.length ?? 0) + (runOpts.inbox?.discard() ?? 0) : 0;
     emitSubagentCompleted(pi, {
       agentId,
       result: resultText,
@@ -2070,6 +2294,7 @@ export async function runAgentTool(
       tokens: usage.totals(),
       toolUses,
       details,
+      ...(discarded > 0 ? { discardedMessages: discarded } : {}),
     });
     pushTerminalUpdate(details);
     const bounded = boundToolResult(resultText, details, limits);
@@ -2227,10 +2452,13 @@ export async function runAgentTool(
     // operator-level `inheritContext` config. Per-call `isolated` (LLM)
     // wins over both when `exposeInheritanceInTool` is on — that's already
     // handled by `resolveIsolated`.
+    // A bus spawn's boolean `isolated` is code, not the model: honoured regardless of `exposeInheritanceInTool`.
     const isolated =
-      typeof agentConfig?.inherit_context === "boolean"
-        ? !agentConfig.inherit_context
-        : resolveIsolated(args.isolated);
+      typeof runOpts.isolated === "boolean"
+        ? runOpts.isolated
+        : typeof agentConfig?.inherit_context === "boolean"
+          ? !agentConfig.inherit_context
+          : resolveIsolated(args.isolated);
     const inheritanceOpts = isolated
       ? { isolated: true as const }
       : { isolated: false as const, ...getInheritanceCompression() };
@@ -2261,7 +2489,21 @@ export async function runAgentTool(
     const settingsManager = SettingsManager.create(cwd, getAgentDir(), {
       projectTrusted: resolveChildProjectTrust(cwd, getAgentDir()),
     });
-    const resourceLoader = await createChildLoader(cwd, settingsManager);
+    const loaderFault: LoaderFault = {};
+    const resourceLoader = await createChildLoader(cwd, settingsManager, runOpts.loader, loaderFault);
+    // A throwing inline factory (or a bad `skillsOverride`) would leave the child without its team tools: fail the
+    // run before its first prompt instead. Settings- and project-discovered extension errors keep today's behaviour.
+    const inlineError = resourceLoader
+      .getExtensions?.()
+      .errors?.find((e: { path?: unknown }) => typeof e.path === "string" && e.path.startsWith("<inline:"));
+    if (inlineError) {
+      const message = `inline extension ${inlineError.path} failed to load: ${inlineError.error}`;
+      return failWith("error", message, `Subagent failed: ${message}`, "extension_load_failed");
+    }
+    if (loaderFault.skillsOverride) {
+      const message = `loader.skillsOverride rejected: ${loaderFault.skillsOverride}`;
+      return failWith("error", message, `Subagent failed: ${message}`, "skills_override_failed");
+    }
     // pi's session.abort() is a no-op before a run starts, so a Stop pressed
     // during construction must be checked here, not relayed.
     throwIfAborted(ctrl.signal);
@@ -2311,9 +2553,9 @@ export async function runAgentTool(
     const availableTools = session
       .getActiveToolNames()
       .filter((n) => !SUBAGENT_MANAGEMENT_TOOLS.includes(n));
-    const activeTools = agentConfig?.tools
-      ? availableTools.filter((n) => agentConfig.tools!.includes(n))
-      : availableTools;
+    // A bus spawn's `tools` replaces the `.md` list; an empty list means no tools (the `.md` path drops an empty list).
+    const toolAllowlist: readonly string[] | undefined = runOpts.tools ?? agentConfig?.tools;
+    const activeTools = toolAllowlist ? availableTools.filter((n) => toolAllowlist.includes(n)) : availableTools;
     // `ask_parent` survives a frontmatter allowlist: it is how a background
     // child reaches its parent, not a capability the .md opts into.
     if (askTool && !activeTools.includes(ASK_PARENT_TOOL_NAME)) activeTools.push(ASK_PARENT_TOOL_NAME);
@@ -2331,6 +2573,8 @@ export async function runAgentTool(
     // Important: call `tracker.onEvent(event)` EXACTLY ONCE per event.
     // It is destructive on `tool_execution_end` (deletes the pairing entry).
     unsubscribe = session.subscribe((event: AgentSessionEvent) => {
+      // An interrupt that landed inside `session.prompt` before pi's run was active: abort on its first event.
+      if (interrupted && (event as { type?: string }).type === "agent_start") void session?.abort();
       // ── pi auto-retry (observed only) ──
       // A provider error reaches the child only as an errored `message_end`,
       // so the `retry` entry is the timeline's record of the failed attempt.
@@ -2477,7 +2721,12 @@ export async function runAgentTool(
         lastAssistant?.stopReason === "error" ? lastRetrySequence : undefined,
       );
       if (failure) return failWith("error", failure, `Subagent failed: ${failure}`);
-      const finalText = storeText("completed", lastAssistant!.text);
+      return completeWith(lastAssistant!.text);
+    }
+
+    /** `subagents:completed` with `text`, and the bounded tool result. */
+    function completeWith(text: string): AgentToolResultWithError<AgentDetails> {
+      const finalText = storeText("completed", text);
       const completedDetails = snapshotDetails("completed");
       emitSubagentCompleted(pi, {
         agentId,
@@ -2495,61 +2744,132 @@ export async function runAgentTool(
       };
     }
 
+    /** An interrupted run is a normal completion, never a failure: partial text or a fixed notice. */
+    function interruptedOutcome(): AgentToolResultWithError<AgentDetails> {
+      return completeWith(lastAssistant?.text.trim() || "Run interrupted.");
+    }
+
     /**
-     * Park a finished background run as `idle` (design D5): release the slot,
-     * hand the caller a handle, and wait. Resolves with the next prompt
-     * (slot re-acquired) or undefined once disposed.
+     * Park a finished background run as `idle` (design D5): release the slot, hand the caller a handle, and wait.
+     * Resolves with the next prompt (slot re-acquired) or undefined once disposed. A managed child whose stop landed
+     * while the run settled ends unparked instead. An interrupt that cancels a continue still waiting for its slot
+     * re-parks here (messages back to the inbox front).
      */
-    async function parkIdle(result: AgentToolResultWithError<AgentDetails>): Promise<string | undefined> {
+    async function parkIdle(
+      result: AgentToolResultWithError<AgentDetails>,
+      first: { aborted?: boolean } = {},
+    ): Promise<string | undefined> {
+      if (runOpts.managed && endReason && endReason !== "parent") {
+        busPhaseVar = "terminal";
+        const by = endReason.by;
+        runOpts.onSettleStopped?.(by === "shutdown" ? "shutdown" : by === "timeout" ? "timeout" : "cancel", runOpts.inbox?.discard() ?? 0);
+        return undefined;
+      }
       releaseSlot?.();
       releaseSlot = undefined;
       if (runTimer) clearTimeout(runTimer);
       runTimer = undefined;
       phase = "idle";
+      busPhaseVar = "idle";
       lastAssistant = undefined;
-      const next = await new Promise<{ message: string; slot: Promise<() => void> } | undefined>((resolve) => {
-        idleHandle = {
-          continueWith(message) {
-            let queued = false;
-            const slot = acquireSpawnSlot(
-              ctrl.signal,
-              (info) => {
-                queued = true;
-                queueInfo = info;
-              },
-              "background",
-            );
-            slot.catch(() => {}); // handled at the await below
-            phase = "queued";
-            idleHandle = undefined;
-            resolve({ message, slot });
-            return queued ? "queued" : "started";
-          },
-          dispose(reason) {
-            if (!idleHandle) return;
-            idleHandle = undefined;
-            resolve(undefined);
-            runOpts.onIdleDisposed?.(reason);
-          },
-        };
-        runOpts.onIdle?.(result, idleHandle);
-      });
-      if (!next) return undefined;
-      releaseSlot = await next.slot; // rejects (SpawnAbortedError) on a stop while re-queued
-      phase = "running";
-      startedAt = Date.now();
-      slotGrantedAt = startedAt;
-      queueInfo = undefined;
-      runOpts.onRunning?.();
-      if (runOpts.timeoutMs && runOpts.timeoutMs > 0) {
-        runTimer = setTimeout(() => requestStop("timeout"), runOpts.timeoutMs);
+      let aborted = first.aborted === true;
+      let reparked = false;
+      for (;;) {
+        const next = await new Promise<
+          { pending: { messages: string[]; cancelled: boolean; cancel(): void }; slot: Promise<() => void> } | undefined
+        >((resolve) => {
+          const handle: InternalIdleHandle = {
+            continueWithMessages(messages) {
+              let queued = false;
+              const slotAbort = new AbortController();
+              const slot = acquireSpawnSlot(
+                AbortSignal.any([ctrl.signal, slotAbort.signal]),
+                (info) => {
+                  queued = true;
+                  queueInfo = info;
+                },
+                "background",
+              );
+              slot.catch(() => {}); // handled at the await below
+              const pending = {
+                messages: [...messages],
+                cancelled: false,
+                cancel() {
+                  pending.cancelled = true;
+                  slotAbort.abort();
+                },
+              };
+              pendingContinue = pending;
+              phase = "queued";
+              busPhaseVar = "pending-slot";
+              idleHandle = undefined;
+              resolve({ pending, slot });
+              return {
+                status: queued ? "queued" : "started",
+                append: (message) => void pending.messages.push(message),
+                cancel: () => pending.cancel(),
+              };
+            },
+            continueWith(message) {
+              return handle.continueWithMessages([message]).status;
+            },
+            dispose(reason) {
+              if (!idleHandle) return;
+              idleHandle = undefined;
+              resolve(undefined);
+              runOpts.onIdleDisposed?.(reason);
+            },
+          };
+          idleHandle = handle;
+          runOpts.onIdle?.(result, handle, { aborted, reparked });
+        });
+        if (!next) return undefined;
+        const { pending } = next;
+        let granted: (() => void) | undefined;
+        try {
+          granted = await next.slot; // rejects (SpawnAbortedError) on a stop while re-queued
+        } catch (err) {
+          if (!(pending.cancelled && !endReason)) throw err;
+        }
+        if (granted && runOpts.managed && endReason) {
+          // A stop landed between the grant and here: release the slot and end before `subagents:started`.
+          granted();
+          throw new SpawnAbortedError("aborted");
+        }
+        if (pending.cancelled && !endReason) {
+          // Interrupted before the run started: back to idle, messages first in line for the next steer.
+          granted?.();
+          pendingContinue = undefined;
+          runOpts.inbox?.prepend(pending.messages);
+          runOpts.onContinueCancelled?.();
+          phase = "idle";
+          busPhaseVar = "idle";
+          queueInfo = undefined;
+          aborted = true;
+          reparked = true;
+          continue;
+        }
+        pendingContinue = undefined;
+        releaseSlot = granted;
+        phase = "running";
+        startedAt = Date.now();
+        slotGrantedAt = startedAt;
+        queueInfo = undefined;
+        runOpts.onRunning?.();
+        if (runOpts.timeoutMs && runOpts.timeoutMs > 0) {
+          runTimer = setTimeout(() => requestStop("timeout"), runOpts.timeoutMs);
+        }
+        return pending.messages.join("\n\n");
       }
-      return next.message;
     }
 
     let prompt = effectivePrompt;
     for (;;) {
+      interrupted = false;
+      promptSent = false;
       // ── Announce running ──
+      // `prompting` starts just BEFORE the emit, so a `subagents:started` handler can already steer or interrupt.
+      busPhaseVar = "prompting";
       const startDetails = snapshotDetails("running");
       emitSubagentStarted(pi, {
         agentId,
@@ -2559,10 +2879,18 @@ export async function runAgentTool(
       });
 
       // ── Run the subagent turn(s) ──
-      await session.prompt(prompt);
+      if (interrupted && !endReason) {
+        // Interrupted from a `started` handler: the prompt is never sent; a keep-alive child keeps it for later.
+        if (runOpts.keepAlive?.()) runOpts.inbox?.prepend([prompt]);
+      } else {
+        promptSent = true;
+        await session.prompt(prompt);
+      }
+      busPhaseVar = "settling";
 
       // ── Aborted (parent) or stopped (`subagents:stop`)? ──
       if (endReason) {
+        busPhaseVar = "terminal";
         blockDeltas.dispose();
         progress.flush();
         return endedByAbort();
@@ -2570,10 +2898,11 @@ export async function runAgentTool(
 
       blockDeltas.close();
       progress.flush();
-      const result = runOutcome();
+      const wasInterrupted = interrupted;
+      const result = wasInterrupted ? interruptedOutcome() : runOutcome();
       // Foreground runs, and background runs with keep-alive off, end here.
       if (!background || !runOpts.keepAlive?.()) return result;
-      const nextPrompt = await parkIdle(result);
+      const nextPrompt = await parkIdle(result, { aborted: wasInterrupted });
       if (nextPrompt === undefined) return result; // disposed: ttl, cap, cancel or shutdown
       prompt = nextPrompt;
     }
@@ -2662,6 +2991,68 @@ function errorResult(text: string, details: AgentDetails): AgentToolResultWithEr
   };
 }
 
+/**
+ * Steps 5-7 of `subagents:spawn` (design D3): cwd, `before_spawn` (veto only for managed), mint, start. Throws on a
+ * broken context; the bus handler turns that into `internal_error`.
+ */
+function runManagedSpawn(
+  pi: ExtensionAPI,
+  background: BackgroundRegistry,
+  controls: AgentControlRegistry,
+  orchestrator: Orchestrator,
+  fields: SpawnRequestFields,
+  ctx: ExtensionContext,
+  registerId: (id: string) => void,
+): SpawnReply {
+  const where = resolveSubagentCwd(ctx.cwd, fields.cwd, fields.cwdScope ?? getCwdScope());
+  if (!where.ok) return { ok: false, reason: where.reason, message: where.message };
+  const hook = runBeforeSpawn(
+    pi,
+    {
+      subagent_type: fields.subagent_type,
+      description: fields.description,
+      prompt: fields.prompt,
+      ...(fields.model !== undefined ? { model: fields.model } : {}),
+      run_in_background: true,
+      ...(fields.timeout_s !== undefined ? { timeout_s: fields.timeout_s } : {}),
+    },
+    true,
+    { owner: fields.managed.owner },
+  );
+  if (hook.veto) return { ok: false, reason: "vetoed", message: `Subagent spawn vetoed: ${hook.reason}` };
+  const id = background.mintId(isManagedIdTaken);
+  registerId(id);
+  const params: AgentToolArgs = {
+    subagent_type: fields.subagent_type,
+    description: fields.description,
+    prompt: fields.prompt,
+    run_in_background: true,
+    ...(fields.model !== undefined ? { model: fields.model } : {}),
+    ...(fields.timeout_s !== undefined ? { timeout_s: fields.timeout_s } : {}),
+  };
+  const { record, status, queuePosition } = startBackgroundRun(pi, background, controls, params, ctx, `bus:${id}`, where.cwd, orchestrator, {
+    managed: {
+      owner: fields.managed.owner,
+      keepAlive: fields.managed.keepAlive === true,
+      ...(fields.managed.idleTtlSec !== undefined ? { idleTtlSec: fields.managed.idleTtlSec } : {}),
+    },
+    id,
+    options: {
+      inline: fields.inline === true,
+      ...(typeof fields.isolated === "boolean" ? { isolated: fields.isolated } : {}),
+      ...(fields.tools !== undefined ? { tools: fields.tools } : {}),
+      ...(fields.loader !== undefined ? { loader: fields.loader } : {}),
+    },
+  });
+  return {
+    ok: true,
+    id: record.id,
+    agentId: record.agentId,
+    status: status === "queued" ? "queued" : "running",
+    ...(queuePosition !== undefined ? { queuePosition } : {}),
+  };
+}
+
 // ─── Activation ──────────────────────────────────────────────────────────
 
 /**
@@ -2690,7 +3081,41 @@ export default function activate(pi: ExtensionAPI): void {
         notifyParent: isNotifyParentEnabled,
       })
     : undefined;
-  pi.registerTool(makeAgentTool(pi, exposeIsolated, controls, background, orchestrator));
+
+  // ── Bus request API for in-process extensions (change: add-agent-teams-bus-api) ──
+  const busApi: BusApi = registerBusApi({
+    pi,
+    hasRegistry: background !== undefined && orchestrator !== undefined,
+    checkModel: (ref) => resolveModelFromRef(pi, ref, undefined).error,
+    ...(background && orchestrator
+      ? {
+          runSpawn: (fields, ctx, registerId) =>
+            runManagedSpawn(pi, background, controls, orchestrator, fields, ctx as ExtensionContext, registerId),
+          owner: createOwnerOps({ pi, background, controls, orchestrator }),
+        }
+      : {}),
+  });
+  // MUST be this extension's first `session_shutdown` handler: pi awaits one extension's handlers in registration
+  // order, so the flag is set before any shutdown stop emits `subagents:completed`, and a spawn emitted from such an
+  // event handler can never start a child during shutdown.
+  pi.on("session_shutdown", () => {
+    busApi.shutdown();
+    return undefined;
+  });
+  // Keep the latest context: the bus spawn needs the lead's cwd, model and thinking level.
+  pi.on("session_start", (_e, ctx) => {
+    busApi.setContext(ctx);
+    return undefined;
+  });
+  pi.on("turn_start", (_e, ctx) => {
+    busApi.setContext(ctx);
+    return undefined;
+  });
+  pi.on("before_agent_start", (_e, ctx) => {
+    busApi.setContext(ctx);
+    return undefined;
+  });
+  pi.registerTool(makeAgentTool(pi, exposeIsolated, controls, background, orchestrator, (ctx) => busApi.setContext(ctx)));
   if (background && orchestrator) {
     // One tool for every background action (design D0).
     pi.registerTool(
@@ -2701,6 +3126,7 @@ export default function activate(pi: ExtensionAPI): void {
         disposeIdle: (record) => orchestrator.dispose(record, "cancel"),
         orchestrator,
         isForeground: (id) => controls.has(id) && typeof background.lookup(id) === "string",
+        onContext: (ctx) => busApi.setContext(ctx),
       }),
     );
     // Stop every outstanding background subagent when the session ends (D9).
@@ -2747,12 +3173,19 @@ export default function activate(pi: ExtensionAPI): void {
   // Fires on BOTH `reason: "startup"` and `"reload"` (not gated on reason).
   // Side-effect-only: returns undefined (no ResourcesDiscoverResult fabricated).
   // A discovery failure must never block resource discovery or tool registration.
-  pi.on("resources_discover", (event) => {
+  pi.on("resources_discover", (event, ctx) => {
+    busApi.setContext(ctx);
     try {
       refreshPackageAgentIndex(event.cwd, getAgentDir());
     } catch {
       /* best-effort — never throw out of a lifecycle handler */
     }
+    return undefined;
+  });
+  // Registered LAST: after every other shutdown handler (the background one stops and disposes outstanding runs),
+  // the activation leaves the registry and its managed ids become bounded tombstones (design D17).
+  pi.on("session_shutdown", () => {
+    busApi.retire();
     return undefined;
   });
 }

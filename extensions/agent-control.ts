@@ -67,6 +67,8 @@ export interface AgentControlDeps {
   orchestrator?: Orchestrator;
   /** `id` names a foreground run of this activation (steer → `foreground`). */
   isForeground?: (id: string) => boolean;
+  /** Called with every `execute` context (the bus API keeps the latest). See change: add-agent-teams-bus-api. */
+  onContext?: (ctx: ExtensionContext) => void;
 }
 
 /** Cut `text` to `max` chars (0 = unlimited). */
@@ -425,6 +427,7 @@ export function makeAgentControlTool(deps: AgentControlDeps) {
       onUpdate: AgentToolUpdateCallback<unknown> | undefined,
       ctx: ExtensionContext,
     ): Promise<ToolResult> {
+      deps.onContext?.(ctx);
       const { action, ...params } = rawParams as { action?: unknown } & Record<string, unknown>;
       const valid = AGENT_CONTROL_ACTIONS.join(", ");
       if (typeof action !== "string" || !(AGENT_CONTROL_ACTIONS as readonly string[]).includes(action)) {

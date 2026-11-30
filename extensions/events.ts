@@ -336,6 +336,7 @@ export function emitSubagentCreated(
 ): void {
   emit(pi, "subagents:created", {
     id: args.agentId,
+    agentId: args.agentId,
     type: args.type,
     description: args.description,
     details: args.details,
@@ -353,6 +354,7 @@ export function emitSubagentStarted(
 ): void {
   emit(pi, "subagents:started", {
     id: args.agentId,
+    agentId: args.agentId,
     type: args.type,
     description: args.description,
     details: args.details,
@@ -374,6 +376,7 @@ export function emitSubagentProgress(
   const { entries: _omit, ...details } = args.details;
   emit(pi, "subagents:started", {
     id: args.agentId,
+    agentId: args.agentId,
     details,
   });
 }
@@ -440,15 +443,19 @@ export function emitSubagentCompleted(
     tokens: TokenUsage;
     toolUses: number;
     details: AgentDetails;
+    /** Undelivered steer messages a stop discarded; emitted only when > 0. See change: add-agent-teams-bus-api. */
+    discardedMessages?: number;
   },
 ): void {
   emit(pi, "subagents:completed", {
     id: args.agentId,
+    agentId: args.agentId,
     result: args.result,
     durationMs: args.durationMs,
     tokens: args.tokens,
     toolUses: args.toolUses,
     details: args.details,
+    ...(args.discardedMessages !== undefined && args.discardedMessages > 0 ? { discardedMessages: args.discardedMessages } : {}),
   });
 }
 
@@ -460,14 +467,18 @@ export function emitSubagentFailed(
     durationMs: number;
     toolUses?: number;
     details: AgentDetails;
+    /** Why the run failed before its first prompt (bus spawns). See change: add-agent-teams-bus-api. */
+    reason?: "extension_load_failed" | "skills_override_failed";
   },
 ): void {
   emit(pi, "subagents:failed", {
     id: args.agentId,
+    agentId: args.agentId,
     error: args.error,
     durationMs: args.durationMs,
     toolUses: args.toolUses,
     details: args.details,
+    ...(args.reason ? { reason: args.reason } : {}),
   });
 }
 
