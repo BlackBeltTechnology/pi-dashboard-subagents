@@ -468,3 +468,35 @@ export function getBackgroundAgent(
 export function stopSubagent(pi: ExtensionAPI, agentId: string): void {
   emitMutable(pi, SUBAGENT_CHANNELS.stop, { agentId } satisfies StopRequest);
 }
+/** Query `subagents:capabilities`; `undefined` when no handler answered. */
+export function querySubagentCapabilities(pi: ExtensionAPI): CapabilitiesQuery["out"] {
+  const payload: CapabilitiesQuery = {};
+  emitMutable(pi, SUBAGENT_CHANNELS.capabilities, payload);
+  return payload.out;
+}
+
+/** Spawn a managed child over the bus; `undefined` when no handler answered. */
+export function requestSubagentSpawn(pi: ExtensionAPI, request: SpawnRequestFields): SpawnReply | undefined {
+  const payload: SpawnRequest = { request };
+  emitMutable(pi, SUBAGENT_CHANNELS.spawn, payload);
+  return payload.out;
+}
+
+/** Steer or continue a managed child; `undefined` when no handler answered. */
+export function requestSubagentSteer(
+  pi: ExtensionAPI,
+  id: string,
+  message: string,
+  mode?: "steer" | "followUp",
+): Promise<SteerReply> | undefined {
+  const payload: SteerRequest = { id, message, ...(mode ? { mode } : {}) };
+  emitMutable(pi, SUBAGENT_CHANNELS.steerRequest, payload);
+  return payload.out;
+}
+
+/** Interrupt a managed child's current turn; `undefined` when no handler answered. */
+export function requestSubagentInterrupt(pi: ExtensionAPI, id: string): Promise<InterruptReply> | undefined {
+  const payload: InterruptRequest = { id };
+  emitMutable(pi, SUBAGENT_CHANNELS.interruptRequest, payload);
+  return payload.out;
+}

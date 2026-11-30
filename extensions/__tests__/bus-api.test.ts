@@ -37,6 +37,7 @@ import {
 } from "./bus-harness.js";
 import activate from "../agent.js";
 import { getBusRegistry } from "../bus-api.js";
+import { querySubagentCapabilities, requestSubagentInterrupt, requestSubagentSpawn, requestSubagentSteer } from "../hooks.js";
 
 /** Fault switches for the settings module (a throwing getter inside capabilities). */
 const faults = vi.hoisted(() => ({ settings: false }));
@@ -1967,5 +1968,43 @@ describe("same-tick settle", () => {
     created[1]!.finish();
     await tick();
     expect(seen).toEqual([[a.out.agentId, 1], [b.out.agentId, 0]]);
+  });
+});
+
+// ─── 12. typed helpers ───────────────────────────────────────────────────
+
+describe("typed helpers", () => {
+  it("return the same out as raw emits, and undefined when nobody answers", async () => {
+    const created = installSessions();
+    const fp = await lead();
+    const bare = fakePi(); // no extension activated on this bus
+    expect(querySubagentCapabilities(fp.pi)).toEqual(emitCaps(fp).out);
+    expect(querySubagentCapabilities(bare.pi)).toBeUndefined();
+    const spawned = requestSubagentSpawn(fp.pi, spawnFields());
+    expect(spawned).toMatchObject({ ok: true, status: "running" });
+    expect(requestSubagentSpawn(bare.pi, spawnFields())).toBeUndefined();
+    await tick();
+    const id = (spawned as { id: string }).id;
+    expect(await requestSubagentSteer(fp.pi, id, "hi", "followUp")).toBe("queued");
+    expect(await requestSubagentInterrupt(fp.pi, id)).toBe("interrupted");
+    expect(requestSubagentSteer(bare.pi, id, "hi")).toBeUndefined();
+    expect(requestSubagentInterrupt(bare.pi, id)).toBeUndefined();
+    await tick();
+    expect(created[0]!.queued).toEqual(["followUp:hi"]);
+  });
+
+  it("the package entry exports the contract constants, helpers and channel names", async () => {
+    const api = await import("../index.js");
+    expect(api.SUBAGENTS_BUS_API_VERSION).toBe(1);
+    expect(api.SUBAGENTS_BUS_FEATURES).toEqual(["spawn", "steer", "managed", "loader", "loader_skills", "interrupt", "cwd_scope"]);
+    for (const name of ["querySubagentCapabilities", "requestSubagentSpawn", "requestSubagentSteer", "requestSubagentInterrupt"]) {
+      expect(typeof (api as Record<string, unknown>)[name]).toBe("function");
+    }
+    expect(api.SUBAGENT_CHANNELS).toMatchObject({
+      capabilities: "subagents:capabilities",
+      spawn: "subagents:spawn",
+      steerRequest: "subagents:steer_request",
+      interruptRequest: "subagents:interrupt_request",
+    });
   });
 });
