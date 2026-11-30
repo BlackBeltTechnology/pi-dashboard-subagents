@@ -822,7 +822,7 @@ A spawn SHALL be answered by the first activation to run that has a context and 
 
 ### Requirement: Id-addressed requests SHALL act on the exact owner's child
 
-`steer_request` and `interrupt_request` SHALL be claimed by the first non-disposed activation on the bus to run (the first to run when all are disposed), then validated. The claimer SHALL act on the managed child with the exact `id` through its owning activation, never a prefix, an `agentId` or session entries; else answer `not_alive` for an id whose owner is disposed or that is tombstoned, else leave `out` unset (nobody holds the id; the consumer's recorded contract reads an empty reply that way). With every activation on the bus disposed, a valid request SHALL get `not_alive`.
+`steer_request` and `interrupt_request` SHALL be claimed by the first non-disposed activation on the bus (the first to run when all are disposed), then validated. The claimer SHALL act on the managed child with the exact `id` through its owner, never by prefix, `agentId` or session entries. A disposed owner or a tombstoned id SHALL get `not_alive`; an id nobody holds SHALL leave `out` unset. With every activation disposed, a valid request SHALL get `not_alive`.
 
 #### Scenario: Id owned elsewhere
 
