@@ -761,7 +761,11 @@ export function registerBusApi(deps: BusApiDeps): BusApi {
     }
   });
 
-  /** Id requests: claim first, then read the payload inside the guard; the reply is a Promise that never rejects. */
+  /**
+   * Id requests: claim first (from activation state alone), then read the payload inside the guard. The reply is a
+   * Promise that never rejects. An id that NO activation holds (not owned, not tombstoned) leaves `out` unset: the
+   * consumer's recorded contract reads an empty reply as "nobody holds it" and its acceptance test pins it.
+   */
   const idRequest = (
     channel: string,
     validate: (payload: unknown) => Invalid | { ok: true; id: string; message?: string; mode?: "steer" | "followUp" },
@@ -773,19 +777,31 @@ export function registerBusApi(deps: BusApiDeps): BusApi {
       refresh();
       if (retiredAsStale()) return;
       if (!aloneOnBus() && idAnswererNow(activation.busId) !== activation) return;
-      const answer = async (): Promise<unknown> => {
-        try {
-          const v = validate(payload);
-          if (!v.ok) return { ok: false, reason: v.reason, field: v.field, message: v.message };
-          const found = lookupOwnerNow(activation.busId, v.id);
-          if (found.kind === "not_alive") return "not_alive";
-          if (found.kind === "not_found") return "not_found";
-          return await run(found.activation, v);
-        } catch (err) {
-          return internalError(err);
+      try {
+        const v = validate(payload);
+        if (!v.ok) {
+          req.out = Promise.resolve({ ok: false, reason: v.reason, field: v.field, message: v.message });
+          return;
         }
-      };
-      req.out = answer();
+        const found = lookupOwnerNow(activation.busId, v.id);
+        if (found.kind === "not_found") return;
+        if (found.kind === "not_alive") {
+          req.out = Promise.resolve("not_alive");
+          return;
+        }
+        // `run` starts synchronously (the phase dispatch sees the phase of this very moment); a throw or a
+        // rejection becomes `internal_error`, never a rejected Promise.
+        const owner = found.activation;
+        req.out = (async (): Promise<unknown> => {
+          try {
+            return await run(owner, v);
+          } catch (err) {
+            return internalError(err);
+          }
+        })();
+      } catch (err) {
+        req.out = Promise.resolve(internalError(err));
+      }
     });
   };
   idRequest(

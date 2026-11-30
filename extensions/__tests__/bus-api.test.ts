@@ -1557,18 +1557,22 @@ describe("id-addressed routing", () => {
     await tick();
   });
 
-  it("prefix 'bg-', an ambiguous prefix and an unknown id → not_found; interrupt unknown too", async () => {
+  it("an id no activation holds (prefix 'bg-', ambiguous prefix, agentId, unknown) leaves out unset: the consumer's recorded contract", async () => {
     const created = installSessions();
     const fp = await lead();
     idDraws.next.push("a1b2c3", "a9f8e7");
     const one = emitSpawn(fp);
     const two = emitSpawn(fp);
     expect([one.out.id, two.out.id]).toEqual(["bg-a1b2c3", "bg-a9f8e7"]);
-    expect(await emitSteer(fp, "bg-", "m").out).toBe("not_found");
-    expect(await emitSteer(fp, "bg-a", "m").out).toBe("not_found");
-    expect(await emitSteer(fp, one.out.agentId, "m").out).toBe("not_found"); // agentId never matches
-    expect(await emitSteer(fp, "bg-zzzzzz", "m").out).toBe("not_found");
-    expect(await emitInterrupt(fp, "bg-zzzzzz").out).toBe("not_found");
+    await tick();
+    expect(emitSteer(fp, "bg-", "m").out).toBeUndefined();
+    expect(emitSteer(fp, "bg-a", "m").out).toBeUndefined();
+    expect(emitSteer(fp, one.out.agentId, "m").out).toBeUndefined(); // agentId never matches
+    expect(emitSteer(fp, "bg-zzzzzz", "m").out).toBeUndefined();
+    expect(emitInterrupt(fp, "bg-zzzzzz").out).toBeUndefined();
+    // invalid still answers, and an owned id still wins
+    expect(await emitSteer(fp, "", "m").out).toMatchObject({ ok: false, reason: "invalid", field: "id" });
+    expect(await emitSteer(fp, one.out.id, "m", "followUp").out).toBe("queued");
     await tick();
     created.forEach((c) => c.finish());
     await tick();
@@ -1587,6 +1591,7 @@ describe("id-addressed routing", () => {
     await a.fire("session_shutdown");
     expect(await emitSteer(b, m.out.id, "m").out).toBe("not_alive");
     expect(await emitInterrupt(b, m.out.id).out).toBe("not_alive");
+    expect(emitSteer(b, "bg-never", "m").out).toBeUndefined(); // live activation, unknown id: unset
     // b is the only one left: while its shutdown runs (a shutdown stop emits `completed`) every activation is disposed
     const own = emitSpawn(b);
     await tick();
@@ -2006,5 +2011,58 @@ describe("typed helpers", () => {
       steerRequest: "subagents:steer_request",
       interruptRequest: "subagents:interrupt_request",
     });
+  });
+});
+
+// ─── the consumer's recorded-contract scenarios (agent-teams `inproc-contract.test.ts`, live-upstream suite) ───
+
+describe("consumer contract scenarios", () => {
+  const minimalPi = () => {
+    const bus = createFakeBus();
+    // the consumer's own fake pi: a bus, no-op lifecycle hooks, no sendMessage / appendEntry
+    const pi: any = {
+      events: { emit: (c: string, d: unknown) => bus.emit(c, d), on: (c: string, h: (d: any) => void) => bus.handlers.set(c, [...(bus.handlers.get(c) ?? []), h]) },
+      on() {},
+      registerTool() {},
+      registerCommand() {},
+      registerMessageRenderer() {},
+    };
+    return { pi, bus };
+  };
+
+  it("activates on the consumer's minimal fake pi and answers the capability handshake", () => {
+    const { pi } = minimalPi();
+    activate(pi);
+    const q: { out?: any } = {};
+    pi.events.emit("subagents:capabilities", q);
+    expect(q.out.apiVersion).toBe(1);
+    expect(Number.isInteger(q.out.limits.maxConcurrent) && q.out.limits.maxConcurrent > 0).toBe(true);
+  });
+
+  it("the package activated twice on one bus: one reply for spawn; unknown ids leave out unset", () => {
+    const { pi } = minimalPi();
+    activate(pi);
+    activate(pi);
+    let writes = 0;
+    let out: unknown;
+    const req: any = { request: spawnFields() };
+    Object.defineProperty(req, "out", { get: () => out, set: (v) => ((out = v), writes++) });
+    pi.events.emit("subagents:spawn", req);
+    expect(writes).toBe(1);
+    expect(out).toMatchObject({ ok: false, reason: "no_context" }); // a spawn before any ExtensionContext
+    const steer: any = { id: "bg-none", message: "m" };
+    pi.events.emit("subagents:steer_request", steer);
+    expect(steer.out).toBeUndefined();
+    const interrupt: any = { id: "bg-none" };
+    pi.events.emit("subagents:interrupt_request", interrupt);
+    expect(interrupt.out).toBeUndefined();
+  });
+
+  it("stop of an unknown agentId emits nothing but the stop itself", () => {
+    const fp = fakePi();
+    activate(fp.pi);
+    const before = fp.emitted.length;
+    fp.pi.events.emit("subagents:stop", { agentId: "agent-none" });
+    expect(fp.emitted.slice(before).map((e) => e.channel)).toEqual(["subagents:stop"]);
   });
 });

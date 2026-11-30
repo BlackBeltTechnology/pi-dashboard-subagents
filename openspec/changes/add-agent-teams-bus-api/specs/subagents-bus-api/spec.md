@@ -822,7 +822,7 @@ A spawn SHALL be answered by the first activation to run that has a context and 
 
 ### Requirement: Id-addressed requests SHALL act on the exact owner's child
 
-`steer_request` and `interrupt_request` SHALL be claimed by the first non-disposed activation on the bus to run (the first to run when all are disposed), then validated. The claimer SHALL act on the managed child with the exact `id` through its owning activation, never a prefix, an `agentId` or session entries; else answer `not_alive` for an id whose owner is disposed or that is tombstoned, else `not_found`. With every activation on the bus disposed, a valid request SHALL get `not_alive`.
+`steer_request` and `interrupt_request` SHALL be claimed by the first non-disposed activation on the bus to run (the first to run when all are disposed), then validated. The claimer SHALL act on the managed child with the exact `id` through its owning activation, never a prefix, an `agentId` or session entries; else answer `not_alive` for an id whose owner is disposed or that is tombstoned, else leave `out` unset (nobody holds the id; the consumer's recorded contract reads an empty reply that way). With every activation on the bus disposed, a valid request SHALL get `not_alive`.
 
 #### Scenario: Id owned elsewhere
 
@@ -840,12 +840,12 @@ A spawn SHALL be answered by the first activation to run that has a context and 
 
 - **GIVEN** a managed child `bg-a1b2c3`
 - **WHEN** a steer request names `bg-`, or `bg-a` while `bg-a1b2c3` and `bg-a9f8e7` exist
-- **THEN** `out` SHALL resolve to `not_found`
+- **THEN** `out` SHALL stay unset
 
 #### Scenario: Unknown id
 
 - **WHEN** a steer or interrupt request names an id no activation on the bus owns
-- **THEN** `out` SHALL resolve to `not_found`
+- **THEN** `out` SHALL stay unset
 
 #### Scenario: Owner disposed
 
@@ -856,7 +856,7 @@ A spawn SHALL be answered by the first activation to run that has a context and 
 #### Scenario: Interrupt unknown id
 
 - **WHEN** `subagents:interrupt_request { id: "bg-zzzzzz" }` names an id no activation on the bus owns
-- **THEN** `out` SHALL resolve to `not_found`
+- **THEN** `out` SHALL stay unset
 
 #### Scenario: Interrupt invalid id
 
@@ -895,7 +895,7 @@ At the end of its `session_shutdown` work an activation SHALL remove itself from
 
 - **GIVEN** 1 001 managed ids tombstoned in spawn order
 - **WHEN** a steer request names the oldest
-- **THEN** `out` SHALL resolve to `not_found`, and for the newest `not_alive`
+- **THEN** `out` SHALL stay unset, and for the newest `not_alive`
 
 ### Requirement: Activations of disposed sessions SHALL be retired
 
