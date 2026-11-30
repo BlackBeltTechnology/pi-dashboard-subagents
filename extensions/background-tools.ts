@@ -320,7 +320,8 @@ export function makeAgentListTool(registry: BackgroundRegistry) {
 
     async execute(): Promise<ToolResult<{ agents: BackgroundAgentSummary[]; counts: BackgroundCounts }>> {
       const now = Date.now();
-      const agents = registry.list().map((r) => summaryOf(r, now));
+      // Managed children are the owner's, not the model's (see change: add-agent-teams-bus-api).
+      const agents = registry.list().filter((r) => !r.managed).map((r) => summaryOf(r, now));
       const counts = registry.counts();
       const lines = agents.map(
         (a) =>
@@ -383,7 +384,7 @@ export function makeAgentCancelTool(registry: BackgroundRegistry, stopAgent: Sto
       if (params.ids === "all") {
         targets = registry
           .list()
-          .filter((r) => !isTerminalStatus(r.status) && matches(r))
+          .filter((r) => !r.managed && !isTerminalStatus(r.status) && matches(r))
           .map((record) => ({ id: record.id, record }));
       } else {
         const ids = (Array.isArray(params.ids) ? params.ids : [params.ids]).filter(

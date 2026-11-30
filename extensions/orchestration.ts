@@ -22,7 +22,7 @@
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
-import type { DisposeReason, IdleHandle, LiveSession } from "./agent.js";
+import type { DisposeReason, IdleHandle, InternalIdleHandle, LiveSession } from "./agent.js";
 import { askLineOf, emitResultRead } from "./background-tools.js";
 import {
   type BackgroundRecord,
@@ -98,15 +98,28 @@ export interface Orchestrator {
    * `handle` the session stays alive (`idle`); without it the result is
    * terminal. No-op when this run is already stored.
    */
-  runEnded(record: BackgroundRecord, result: RunResultLike, handle?: IdleHandle): void;
+  runEnded(
+    record: BackgroundRecord,
+    result: RunResultLike,
+    handle?: IdleHandle,
+    opts?: { aborted?: boolean; settleStop?: { reason: DisposeReason; discarded: number } },
+  ): void;
+  /**
+   * A continue was cancelled before its run started (interrupt): the record is back to `idle` with no outcome.
+   * Re-arms the idle slot and TTL and emits `subagents:idle { aborted: true }`; never drains the inbox.
+   */
+  reparked(record: BackgroundRecord, handle: IdleHandle): void;
   /** The idle session behind `record` was freed (called from the run). */
   idleDisposed(record: BackgroundRecord, reason: DisposeReason): void;
   /** Free an idle subagent. False when it is not idle here. */
   dispose(record: BackgroundRecord, reason: DisposeReason): boolean;
   /** Free every idle subagent. */
   disposeAll(reason: DisposeReason): void;
-  /** Start the next run of an idle subagent; undefined when not idle here. */
-  continueRun(record: BackgroundRecord, message: string): "started" | "queued" | undefined;
+  /**
+   * Start the next run of an idle subagent; undefined when not idle here. Several messages (a managed child's inbox
+   * plus the new one) are joined at slot grant.
+   */
+  continueRun(record: BackgroundRecord, message: string | string[]): "started" | "queued" | undefined;
   /** Post a question; the promise settles on `reply` or rejects on cancel. */
   ask(record: BackgroundRecord, question: string): { questionId: string; answer: Promise<string> };
   /** Answer a pending question. */
@@ -185,10 +198,13 @@ export function createOrchestrator(opts: OrchestratorOptions): Orchestrator {
     return slot.handle;
   }
 
+  /** Idle slots counted by (and evictable through) the idle cap: managed keep-alive children are exempt. */
+  const capped = () => [...idle.values()].filter((slot) => !slot.record.managed);
+
   function enforceCap(): void {
     const max = opts.maxIdle();
-    while (idle.size > Math.max(0, max)) {
-      const oldest = idle.values().next().value!;
+    for (let all = capped(); all.length > Math.max(0, max); all = capped()) {
+      const oldest = all[0]!;
       oldest.handle.dispose("cap");
       unpark(oldest.record); // in case the handle did not report back
     }
@@ -201,6 +217,8 @@ export function createOrchestrator(opts: OrchestratorOptions): Orchestrator {
 
   /** Pending entries of one record: its unread result and undelivered question. */
   function entriesOf(r: BackgroundRecord): MailEntry[] {
+    // Managed children post no mailbox entry: no mail event, no push, no `result_read`.
+    if (r.managed) return [];
     const out: MailEntry[] = [];
     const cwd = r.cwd !== undefined ? { cwd: r.cwd } : {};
     if (r.result && r.readAt === undefined && r.finishedRun !== undefined) {
@@ -292,32 +310,73 @@ export function createOrchestrator(opts: OrchestratorOptions): Orchestrator {
     }
   }
 
+  /** Install the idle slot (TTL timer included), emit `subagents:idle`, apply the idle cap. */
+  function park(record: BackgroundRecord, handle: IdleHandle, aborted: boolean): void {
+    // A managed child uses only its own TTL (absent or 0 = none) and is exempt from the cap.
+    const managed = record.managed;
+    const ttlSec = managed ? (managed.idleTtlSec ?? 0) : opts.idleTtlSec();
+    const timer =
+      ttlSec > 0
+        ? setTimeout(() => {
+            if (idle.get(record.id)?.handle === handle) handle.dispose("ttl");
+          }, ttlSec * 1000)
+        : undefined;
+    (timer as { unref?: () => void } | undefined)?.unref?.();
+    idle.set(record.id, { record, handle, ...(timer ? { timer } : {}) });
+    emit(pi, "subagents:idle", { id: record.id, agentId: record.agentId, run: record.run, ...(aborted ? { aborted: true } : {}) });
+    if (managed) return;
+    if (ttlSec <= 0) handle.dispose("ttl");
+    else enforceCap();
+  }
+
   const self: Orchestrator = {
-    runEnded(record, result, handle) {
+    runEnded(record, result, handle, runOpts) {
       if (!registry.finish(record, result, { idle: handle !== undefined })) return;
       if (!handle) live.delete(record.id);
       persistRun(record, result);
-      announce(record, outcomeKey(record.id, record.run), "outcome", outcomeOf(record));
-      if (!handle) return;
-      const ttlSec = opts.idleTtlSec();
-      const timer =
-        ttlSec > 0
-          ? setTimeout(() => {
-              if (idle.get(record.id)?.handle === handle) handle.dispose("ttl");
-            }, ttlSec * 1000)
-          : undefined;
-      (timer as { unref?: () => void } | undefined)?.unref?.();
-      idle.set(record.id, { record, handle, ...(timer ? { timer } : {}) });
-      emit(pi, "subagents:idle", { id: record.id, agentId: record.agentId, run: record.run });
-      if (ttlSec <= 0) handle.dispose("ttl");
-      else enforceCap();
+      if (!record.managed) announce(record, outcomeKey(record.id, record.run), "outcome", outcomeOf(record));
+      if (!handle) {
+        // A managed stop that landed while the run settled: the child ends unparked, never `idle`.
+        const stop = runOpts?.settleStop;
+        if (stop) {
+          emit(pi, "subagents:disposed", {
+            id: record.id,
+            agentId: record.agentId,
+            reason: stop.reason,
+            ...(stop.discarded > 0 ? { discardedMessages: stop.discarded } : {}),
+          });
+        }
+        return;
+      }
+      park(record, handle, runOpts?.aborted === true);
+      // Drain (managed keep-alive): messages that arrived while the run settled start the next run right after the
+      // `idle` emit; whoever comes first (this drain, or a steer answered in `idle`) takes the whole inbox. An
+      // interrupt-parked child is never restarted.
+      if (record.managed && runOpts?.aborted !== true && record.status === "idle" && (record.inbox?.length ?? 0) > 0) {
+        const messages = record.inbox!;
+        record.inbox = [];
+        self.continueRun(record, messages);
+      }
+    },
+
+    reparked(record, handle) {
+      if (record.status !== "idle") return;
+      park(record, handle, true);
     },
 
     idleDisposed(record, reason) {
       unpark(record);
       live.delete(record.id);
+      // A stop discards a managed child's undelivered messages and reports how many.
+      const discarded = record.managed ? (record.inbox?.length ?? 0) : 0;
+      if (record.managed) record.inbox = [];
       if (registry.dispose(record)) {
-        emit(pi, "subagents:disposed", { id: record.id, agentId: record.agentId, reason });
+        emit(pi, "subagents:disposed", {
+          id: record.id,
+          agentId: record.agentId,
+          reason,
+          ...(discarded > 0 ? { discardedMessages: discarded } : {}),
+        });
       }
     },
 
@@ -337,7 +396,12 @@ export function createOrchestrator(opts: OrchestratorOptions): Orchestrator {
       if (record.status !== "idle") return undefined;
       const handle = unpark(record);
       if (!handle) return undefined;
-      const status = handle.continueWith(message);
+      const messages = Array.isArray(message) ? message : [message];
+      const internal = handle as Partial<InternalIdleHandle>;
+      const status =
+        typeof internal.continueWithMessages === "function"
+          ? internal.continueWithMessages(messages).status
+          : handle.continueWith(messages.join("\n\n"));
       registry.startRun(record, status === "started" ? "running" : "queued");
       return status;
     },
@@ -421,7 +485,7 @@ export function createOrchestrator(opts: OrchestratorOptions): Orchestrator {
       }
       const isLive = (r: BackgroundRecord) => r.status === "queued" || r.status === "running";
       const covered = (): BackgroundRecord[] =>
-        fixed ?? registry.list().filter((r) => isLive(r) || r.asking !== undefined || entriesOf(r).length > 0);
+        fixed ?? registry.list().filter((r) => !r.managed && (isLive(r) || r.asking !== undefined || entriesOf(r).length > 0));
       /** now = return immediately; soon = after the coalesce window; block = keep waiting (D4). */
       const verdict = (): "now" | "soon" | "block" => {
         if (until === "none" || (fixed && fixed.length === 0)) return "now";

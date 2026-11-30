@@ -67,6 +67,8 @@ export interface AgentControlDeps {
   orchestrator?: Orchestrator;
   /** `id` names a foreground run of this activation (steer → `foreground`). */
   isForeground?: (id: string) => boolean;
+  /** Called with every `execute` context (the bus API keeps the latest). See change: add-agent-teams-bus-api. */
+  onContext?: (ctx: ExtensionContext) => void;
 }
 
 /** Cut `text` to `max` chars (0 = unlimited). */
@@ -120,7 +122,7 @@ function waitAction(registry: BackgroundRegistry, orch: Orchestrator): ActionHan
       if (ids && ids.length > 0) {
         return ids.map((id) => registry.lookup(id)).filter((r): r is BackgroundRecord => typeof r !== "string");
       }
-      return registry.list().filter((r) => r.status === "queued" || r.status === "running" || r.asking !== undefined);
+      return registry.list().filter((r) => !r.managed && (r.status === "queued" || r.status === "running" || r.asking !== undefined));
     };
     const push = onUpdate
       ? throttle(() => {
@@ -354,6 +356,19 @@ const DESCRIPTION = [
   "messages {id, from?, limit?, kinds?} — DEBUG view of a child's raw timeline; do not use it to coordinate (use wait / steer).",
 ].join("\n");
 
+/** The first managed record named by `id`, `ids` or `replies[].id`, if any. See change: add-agent-teams-bus-api. */
+function managedIdIn(registry: BackgroundRegistry, params: Record<string, unknown>): { id: string; owner: string } | undefined {
+  const named: unknown[] = [params.id];
+  if (Array.isArray(params.ids)) named.push(...params.ids);
+  if (Array.isArray(params.replies)) for (const r of params.replies) named.push((r as { id?: unknown } | null)?.id);
+  for (const id of named) {
+    if (typeof id !== "string") continue;
+    const hit = registry.lookup(id);
+    if (typeof hit !== "string" && hit.managed) return { id, owner: hit.managed.owner };
+  }
+  return undefined;
+}
+
 export function makeAgentControlTool(deps: AgentControlDeps) {
   const { pi, registry } = deps;
   const builtin: Partial<Record<AgentControlAction, ActionHandler>> = {
@@ -425,6 +440,7 @@ export function makeAgentControlTool(deps: AgentControlDeps) {
       onUpdate: AgentToolUpdateCallback<unknown> | undefined,
       ctx: ExtensionContext,
     ): Promise<ToolResult> {
+      deps.onContext?.(ctx);
       const { action, ...params } = rawParams as { action?: unknown } & Record<string, unknown>;
       const valid = AGENT_CONTROL_ACTIONS.join(", ");
       if (typeof action !== "string" || !(AGENT_CONTROL_ACTIONS as readonly string[]).includes(action)) {
@@ -438,6 +454,14 @@ export function makeAgentControlTool(deps: AgentControlDeps) {
         });
       }
       const act = action as AgentControlAction;
+      // A managed child is the owner's: one guard before dispatch refuses the whole call when ANY named id is managed.
+      const managed = managedIdIn(deps.registry, params);
+      if (managed) {
+        return errorResult(
+          `AgentControl ${act}: ${managed.id} is managed by ${managed.owner} and cannot be controlled from here (managed_child). Nothing was done.`,
+          { action: act, reason: "managed_child", id: managed.id, owner: managed.owner },
+        );
+      }
       const missing = missingParams(act, params);
       if (missing.length > 0) {
         return errorResult(`AgentControl ${act}: missing ${missing.join(", ")}.`, { action: act, missing });

@@ -735,6 +735,114 @@ Failure modes are identical to the frontmatter path. Error messages cite
 the source of the unresolvable ref — either the `.md` file path or the
 literal label `(tool-call argument)` — so operators can trace bad refs.
 
+## Bus API for extensions
+
+Another extension in the same pi runtime (for example an agent-team driver) can
+create, steer, interrupt and stop background children over `pi.events`, with
+no lead-model tool call and without importing this package's state. Four
+request channels carry a **mutable payload that a handler fills synchronously**
+(the `subagents:list` pattern); steer and interrupt answer with a `Promise`.
+Requires 0.9.0; the answer to `subagents:capabilities` is the only source of
+truth for what the installed package can do (never the package version).
+
+| Channel | Payload | `out` |
+| ------- | ------- | ----- |
+| `subagents:capabilities` | `{ out? }` | `{ apiVersion: 1, features, limits }` |
+| `subagents:spawn` | `{ request: {…}, out? }` (every field under `request`) | `{ ok: true, id, agentId, status: "queued" \| "running", queuePosition? }` or `{ ok: false, reason, message, field? }` |
+| `subagents:steer_request` | `{ id, message, mode?, out? }` (flat) | `Promise<"queued" \| "started" \| "not_started" \| "not_alive" \| invalid \| internal_error>` |
+| `subagents:interrupt_request` | `{ id, out? }` (flat) | `Promise<"interrupted" \| "not_running" \| "not_alive" \| invalid \| internal_error>` |
+
+Typed helpers wrap them: `querySubagentCapabilities(pi)`, `requestSubagentSpawn(pi, request)`,
+`requestSubagentSteer(pi, id, message, mode?)`, `requestSubagentInterrupt(pi, id)`
+(each returns the same `out` as a raw emit, `undefined` when nobody answers), plus
+`SUBAGENTS_BUS_API_VERSION` (1), `SUBAGENTS_BUS_FEATURES` and the payload / reply types.
+
+```ts
+import { querySubagentCapabilities, requestSubagentSpawn, requestSubagentSteer } from "@blackbelt-technology/pi-dashboard-subagents";
+
+const caps = querySubagentCapabilities(pi);
+if (caps && "apiVersion" in caps && caps.apiVersion >= 1 && caps.features.includes("spawn")) {
+  const r = requestSubagentSpawn(pi, {
+    subagent_type: "teammate", description: "bob - review", prompt: "Review the diff.",
+    inline: true, isolated: true, ask: false,
+    managed: { owner: "my-extension", keepAlive: true },
+    tools: ["read", "my_send"],
+    loader: { extensionFactories: [myChildExtension], noExtensions: true },
+  });
+  if (r?.ok) await requestSubagentSteer(pi, r.id, "Also check the tests.");
+}
+```
+
+### Capabilities
+
+`apiVersion` is `1`. `features` is `["spawn", "steer", "managed", "loader", "loader_skills", "interrupt", "cwd_scope"]`, or `[]` when `allowBackground` is off (so a consumer fails closed). `limits` is read from settings at query time: `maxConcurrent` (a positive integer: an unlimited setting `0` is reported as the ceiling `64`), `maxBackgroundPending`, `maxIdleBackground`, `cwdScope`.
+
+### Spawn
+
+`subagents:spawn` starts a **managed** background child and answers before `emit` returns. `status` and `queuePosition` are exact (the same place the dock frame shows). The child's `subagents:entry` / `delta` / `retry` events carry `toolCallId: "bus:<id>"`. A rejection creates no record, uses no slot and emits no lifecycle event; only a veto emits `subagents:before_spawn`.
+
+Request fields (all under `request`; a violation answers `invalid` with `field`, a path relative to `request` such as `managed.owner` or `loader.noSkills`):
+
+| Field | Rule |
+| ----- | ---- |
+| `subagent_type` | required string, 1–128 chars (a label; never resolved against `.md` files when `inline`) |
+| `description` | required string, ≤ 200 chars (dock row text; may be empty) |
+| `prompt` | required string, 1–200 000 chars |
+| `managed` | required object `{ owner, keepAlive?, idleTtlSec? }`: `owner` 1–128 chars; `keepAlive` boolean, **default `false`** (the child ends after its run); `idleTtlSec` finite number 0–2 147 483 (0 = no idle timer) |
+| `timeout_s` | optional finite number > 0 and ≤ 2 147 483; the only run-time limit of a managed child (`backgroundTimeoutSec` never applies) |
+| `cwd` | optional non-blank string ≤ 4 096 chars (absent = the lead's cwd; `""`, whitespace or a non-string is `invalid`, never the lead's cwd) |
+| `cwdScope` | optional `"repo"` \| `"any"` for this spawn (overrides the configured `cwdScope`) |
+| `inline`, `isolated` | optional booleans. `inline` skips the agent `.md` lookup; `isolated` decides context inheritance regardless of `exposeInheritanceInTool` |
+| `tools` | optional ≤ 128 strings of ≤ 128 chars: the active-tool allowlist, intersected with the child's tools (`Agent` / `AgentControl` always removed; `[]` = no tools) |
+| `ask` | optional, only `false`: managed children get no `ask_parent` |
+| `model` | optional string ≤ 256 chars, resolved like the `.md` `model:` key (unresolvable → `invalid` `model`) |
+| `loader` | optional object, whitelist below |
+
+Strings and arrays are bounded as listed (counted in UTF-16 code units); an array's length is checked before its entries; every timer is capped at 2 147 483 s (the largest Node timer). Checks run in one fixed order and the first failure wins: (1) no activation on the bus has background on → `unsupported`; (2) the `request` object and its fields → `invalid` (`unsupported` for a non-whitelisted `loader` key); (3) `model` → `invalid`; (4) no context yet or shutting down → `no_context`; (5) cwd → `cwd_not_found` / `cwd_not_dir` / `cwd_out_of_scope`; (6) `before_spawn` veto → `vetoed`. `cap` is reserved and never produced (managed children are outside the caps). A handler exception after claiming answers `internal_error` instead of leaving `out` unset.
+
+The package keeps the latest `ExtensionContext` of its own handler calls (`session_start`, `turn_start`, `before_agent_start`, `resources_discover`, `Agent` / `AgentControl` calls) and drops it at the start of `session_shutdown`. A spawn answers `no_context` until one exists and once shutdown began; retry on the next session event.
+
+### Loader whitelist
+
+`loader` keys: `extensionFactories` (≤ 16 functions or `{ name, factory }`), `noExtensions`, `noContextFiles`, `noSkills` (default `true`) booleans, `appendSystemPrompt` (≤ 16 strings, ≤ 64 000 chars in total), `additionalSkillPaths` (≤ 64 strings of ≤ 4 096), `skillsOverride` (function, ≤ 256 skills returned). Any other key (notably `extensionsOverride`) answers `unsupported`: the package's own settlement stripping always applies. Inline factory extensions keep their `tool_call`, `before_agent_start` and `input` handlers; only `turn_end`, `agent_end`, `agent_before_settle` and `agent_settled` are removed in a child. A factory that throws fails the run **before** `subagents:started` with `subagents:failed` `reason: "extension_load_failed"`; a `skillsOverride` that throws, is malformed or returns more than 256 skills does the same with `reason: "skills_override_failed"`. Errors of settings- or project-discovered extensions never fail the run.
+
+### Managed children
+
+A managed child (every bus spawn) is owned by `managed.owner` and invisible to the lead model:
+
+- never pushed to the lead and never in the mailbox: no `sendMessage`, `subagents:mail`, `subagents:push` or `subagents:result_read` (the run is still persisted as a `subagents:run` entry);
+- left out of `AgentControl` default coverage (`wait` without ids, `list`, `cancel ids: "all"`) and out of every count and the `maxBackgroundPending` / `maxIdleBackground` caps; every model-initiated `AgentControl` action naming one is refused whole with `managed_child` ("managed by `<owner>`");
+- with `keepAlive` it stays `idle` between runs regardless of `backgroundIdleTtlSec` until `subagents:stop`, its own `idleTtlSec` (`subagents:disposed` `reason: "ttl"`), its own `timeout_s` or session shutdown;
+- `subagents:before_spawn` runs for bus spawns with `managed: { owner }` and `background: true` and is **veto only** (a `patch` is ignored);
+- it still emits every `subagents:*` event, so the dock row and popout work unchanged.
+
+### Bus phase, steer and interrupt
+
+Each managed run has one phase, and steer / interrupt act by it. Both match the **exact** short `id` of a managed child.
+
+| Phase | Meaning | `steer_request` | `interrupt_request` |
+| ----- | ------- | --------------- | ------------------- |
+| `queued` | first slot not granted | `not_started` | `not_running` |
+| `prompting` | from just **before** `subagents:started` (so a `started` handler can already act) until the prompt returns | `queued` (session `steer` / `followUp`); after a stop was requested `not_alive` | `interrupted` |
+| `settling` | prompt returned, run not yet parked or ended (`completed` / `failed` handlers run here) | keep-alive: into the **inbox**, `queued`; otherwise `not_alive` | `not_running` (inbox untouched) |
+| `idle` | parked | `started` (continues on the same history; `queued` when no slot is free) | `not_running` |
+| `pending-slot` | a continue waits for its slot | `queued` (appended) | `interrupted` (the continue is cancelled) |
+| `terminal` | ended or disposed | `not_alive` | `not_alive` |
+
+**Inbox.** A steer that lands while a keep-alive run settles is kept and delivered once, in order (joined with blank lines), when the child parks: right after the `subagents:idle` emit the package continues it with the whole inbox. A steer answered in `idle` (even from a `subagents:idle` handler) takes the whole inbox before its own message; whichever comes first empties it.
+
+**Stop discards.** `subagents:stop` discards the inbox and a pending continue's messages. The event ending the child carries `discardedMessages` (only when > 0): `subagents:disposed` (idle or settling) or `subagents:completed` with `details.status: "stopped"` (pending continue). A stop while a run settles ends the child unparked (no `subagents:idle`); `reason` is `shutdown`, `timeout` (the run timer) or `cancel`.
+
+**Interrupt** (feature `interrupt`) aborts the current turn without a failure and without touching the stop path: the run emits `subagents:completed` (partial text, or `Run interrupted.`), never `failed`; a keep-alive child parks and `subagents:idle` carries `aborted: true`, any other child ends `completed`. A prompt not yet sent (an interrupt from a `started` handler) is skipped and kept at the front of the inbox. Interrupting a continue that still waits for its slot returns the record to `idle`, puts its messages back at the front of the inbox, emits `subagents:idle { aborted: true }` and never drains the inbox. Queued `steer` / `followUp` messages survive an interrupt and are delivered in the next run. A stop wins over an interrupt in the same run.
+
+`run` numbers of `subagents:idle` strictly increase but are **not consecutive**: the run number a cancelled continue drew gets no `started` / `completed`, so the next real run is one higher. `completed` / `failed` and the following `idle` of one run are emitted synchronously one after the other (no microtask or timer in between); a run that ends terminally emits no `idle`. Other new fields: `subagents:disposed` `reason: "timeout"` (managed only), `IdleEvent.aborted`, `discardedMessages`, and every `subagents:created` / `started` / `completed` / `failed` payload now carries `agentId` next to `id` (the same value).
+
+### Routing, reload and trust
+
+One process-wide registry on `globalThis[Symbol.for("pi-dashboard-subagents.bus")]` (flags, ids and probe closures only; no context or session object) lets the activations of this package on one bus agree on **one** answerer: a spawn is answered by the first activation with a context and background on (never by an incapable one while a capable one is on the bus); steer and interrupt are claimed from activation state alone and forwarded to the activation that owns the id. Handlers act only while `out` is unset and set it synchronously. An id that no activation holds leaves `out` unset (the consumer reads that as "nobody holds it"); `invalid` is still answered. When an activation shuts down (reload) it leaves the registry and its ids become bounded tombstones (newest 1 000) that answer `not_alive`, so a stale consumer learns its member is gone and an id is never re-minted. Activations of child sessions that pi disposes without `session_shutdown` are retired by a liveness probe on every registry access, so the registry stays as small as the number of live sessions.
+
+Trust: the bus API runs in the lead's process with the lead's privileges. `loader.extensionFactories` executes the caller's code inside the child, `cwdScope: "any"` widens the operator's `cwdScope` for that spawn, and the shared registry can be read or written by any code in the process. A caller already has full `pi` access, so none of this grants it more; do not expose these channels to untrusted code.
+
 ## Wire-protocol contract
 
 This section locks the producer-side contract consumed by the dashboard inspector.
@@ -777,13 +885,14 @@ and a throwing handler is ignored as if absent.
 | observe   | `subagents:answer`        | `{ id, agentId, question_id, via: "reply" \| "cancel" }`    | A pending ask settled. |
 | observe   | `subagents:slot`          | `{ id, agentId, action, queuePosition? }`                   | Slot hand-off around `ask_parent`: `released`, `reacquire_queued`, `reacquired`. |
 | observe   | `subagents:steer`         | `{ id, agentId, mode, result }`                             | One per id of an `AgentControl` `steer` (broadcasts fan out). |
-| observe   | `subagents:idle`          | `{ id, agentId, run }`                                      | A run ended and the session stays alive. |
-| observe   | `subagents:disposed`      | `{ id, agentId, reason: "ttl" \| "cap" \| "cancel" \| "shutdown" }` | An idle session was freed. |
+| observe   | `subagents:idle`          | `{ id, agentId, run, aborted? }`                            | A run ended and the session stays alive. `aborted: true` = an interrupt parked the child (managed children). |
+| observe   | `subagents:disposed`      | `{ id, agentId, reason: "ttl" \| "cap" \| "cancel" \| "shutdown" \| "timeout", discardedMessages? }` | An idle session was freed. `timeout` only for a managed child stopped by its run timer while settling; `discardedMessages` = undelivered steer messages a stop discarded. |
 | observe   | `subagents:mail`          | `{ id, agentId, seq, kind, outcome? }`                      | An entry (`question` / `outcome`) became pending. |
 | observe   | `subagents:mail_dropped`  | `{ id, agentId, seq }`                                      | Deprecated: never emitted (pending entries are never dropped). Type kept for compatibility. |
 | observe   | `subagents:wait`          | `{ phase: "start", ids? }` / `{ phase: "end", returned, timedOut }` | An `AgentControl` `wait` began / ended. |
 | observe   | `subagents:push`          | `{ seqs, count, triggerTurn }`                              | A batched update was sent to the parent. |
-| intercept | `subagents:before_spawn`  | `{ args, background, veto?, reason?, patch? }`              | Runs before anything is created, for foreground and background spawns. `veto: true` → the call returns an error containing `reason`. `patch` may override `prompt`, `model`, `description`. |
+| intercept | `subagents:before_spawn`  | `{ args, background, managed?, veto?, reason?, patch? }`    | Runs before anything is created, for foreground, background and bus (`subagents:spawn`) spawns. `veto: true` → the call returns an error containing `reason` (`vetoed` on the bus). `patch` may override `prompt`, `model`, `description`, except for managed (bus) spawns, where it is ignored. |
+| request   | `subagents:capabilities`, `subagents:spawn`, `subagents:steer_request`, `subagents:interrupt_request` | see [Bus API for extensions](#bus-api-for-extensions) | Query / request channels of in-process extensions. `subagents:completed` also carries `discardedMessages` (a stop of a pending continue) and `subagents:failed` a `reason` (`extension_load_failed` / `skills_override_failed`). |
 | intercept | `subagents:before_store`  | `{ id?, agentId, background, status, result, patch? }`      | Runs on every terminal state before the result is emitted, bounded, stored or returned. A string `patch.result` replaces the result text (e.g. redaction). |
 | query     | `subagents:list`          | `{ filter?: { status? }, out? }`                            | The owning session fills `out` with the same rows as the `list` action. |
 | query     | `subagents:get`           | `{ id, from?, limit?, kinds?, out? }`                       | The owning session fills `out` with `{ status, messages }` (as `wait`'s `details.agents` / the `messages` action). Unknown ids leave `out` unset. Never marks a result read. |
@@ -834,15 +943,15 @@ Emissions are no-ops when `pi.events` is undefined — the run continues; the pa
 
 ### Payload shape
 
-All four channels send `{ id: string, ..., details: AgentDetails }`. The `id` equals `details.agentId`.
+All four channels send `{ id: string, agentId: string, ..., details: AgentDetails }`. The `id` and `agentId` both equal `details.agentId`.
 
 Per-channel extras:
 
 ```ts
 subagents:created   → { id, type, description, details }
 subagents:started   → { id, type?, description?, details }    // type/description on first emission only
-subagents:completed → { id, result, durationMs, tokens, toolUses, details }
-subagents:failed    → { id, error, durationMs, toolUses?, details }
+subagents:completed → { id, result, durationMs, tokens, toolUses, details, discardedMessages? }
+subagents:failed    → { id, error, durationMs, toolUses?, details, reason? }
 subagents:entry     → { v: 1, agentId, toolCallId, index, entry }  // SubagentEntryEvent
 ```
 

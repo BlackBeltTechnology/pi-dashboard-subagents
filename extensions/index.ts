@@ -216,7 +216,32 @@ export {
   onSubagentEvent,
   stopSubagent,
   SUBAGENT_CHANNELS,
+  // Bus request API for in-process extensions. See change: add-agent-teams-bus-api.
+  type BusInternalError,
+  type BusRefusal,
+  type CapabilitiesQuery,
+  type CapabilitiesReply,
+  type InterruptOutcome,
+  type InterruptReply,
+  type InterruptRequest,
+  type ManagedOptions,
+  type SpawnFailReason,
+  type SpawnLoaderOptions,
+  type SpawnReply,
+  type SpawnRequest,
+  type SpawnRequestFields,
+  type SteerOutcome,
+  type SteerReply,
+  type SteerRequest,
+  type SubagentFailReason,
+  type SubagentsFeature,
+  querySubagentCapabilities,
+  requestSubagentInterrupt,
+  requestSubagentSpawn,
+  requestSubagentSteer,
 } from "./hooks.js";
+export { type BusPhase, type InternalIdleHandle, type PendingContinue } from "./agent.js";
+export { SUBAGENTS_BUS_API_VERSION, SUBAGENTS_BUS_FEATURES } from "./bus-api.js";
 // Orchestration: one AgentControl tool, mailbox / asks / steer, per-child cwd.
 // See change: add-subagent-orchestration.
 export {
