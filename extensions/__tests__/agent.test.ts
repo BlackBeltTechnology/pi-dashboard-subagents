@@ -30,10 +30,10 @@ import {
   selectEffectiveModelRef,
   stripChildSettlementHandlers,
 } from "../agent.js";
-import activate, { runAgentTool } from "../agent.js";
+import activate, { createAgentControlRegistry, runAgentTool } from "../agent.js";
 import { invalidateSettingsCache } from "../settings.js";
 import { buildDetails } from "../events.js";
-import { createAgentSession } from "@earendil-works/pi-coding-agent";
+import { createAgentSession, SessionManager } from "@earendil-works/pi-coding-agent";
 
 // `buildDetails` is spied (not replaced) so the spawn tests can assert that a
 // coalesced burst does NOT compute a details snapshot per event.
@@ -2017,6 +2017,191 @@ describe("runAgentTool spawn path", () => {
       created[0].finish();
       await run;
       expect(blockText(on("subagents:delta"), 0)).toBe("z".repeat(1000));
+    });
+  });
+
+  // ── record-subagent-usage ──
+  describe("parent usage accounting", () => {
+    const U = (n: number) => ({
+      input: n,
+      output: 1,
+      cacheRead: 2,
+      cacheWrite: 3,
+      totalTokens: n + 6,
+      cost: { input: 0.01, output: 0.02, cacheRead: 0, cacheWrite: 0, total: 0.03 * n },
+    });
+    const billed = (n: number, extra: Record<string, unknown> = {}) => ({
+      type: "message_end",
+      message: {
+        role: "assistant",
+        provider: "prov",
+        model: `model-${n}`,
+        usage: U(n),
+        stopReason: "toolUse",
+        content: [{ type: "text", text: `turn ${n}` }],
+        ...extra,
+      },
+    });
+    const done = { stopReason: "stop", content: [{ type: "text", text: "done" }] };
+
+    function usagePi(appendUsage: any = vi.fn()) {
+      return { events: { emit: vi.fn() }, appendUsage } as any;
+    }
+
+    afterEach(() => {
+      (SessionManager.inMemory as any).mockReset();
+    });
+
+    it("records each billed child assistant message in the parent", async () => {
+      writeConfig({ maxConcurrent: 0 });
+      const created = installSessions();
+      const pi = usagePi();
+      const run = runAgentTool(tmpCwd, args("p"), undefined, undefined, fakeCtx(), pi);
+      await settle();
+      created[0].emit({ type: "message_end", message: { role: "user", usage: U(9) } });
+      created[0].emit(billed(1));
+      created[0].emit(billed(2));
+      created[0].finish(done); // no usage → not recorded
+      const res: any = await run;
+      expect(res.details.status).toBe("completed");
+      const note = `t ${res.details.agentId}`;
+      expect(pi.appendUsage.mock.calls.map((c: any[]) => c[0])).toEqual([
+        { kind: "subagent", provider: "prov", model: "model-1", usage: U(1), note },
+        { kind: "subagent", provider: "prov", model: "model-2", usage: U(2), note },
+      ]);
+    });
+
+    it("records billed turns of a run that fails afterwards", async () => {
+      writeConfig({ maxConcurrent: 0 });
+      const created = installSessions();
+      const pi = usagePi();
+      const run = runAgentTool(tmpCwd, args("p"), undefined, undefined, fakeCtx(), pi);
+      await settle();
+      created[0].emit(billed(1));
+      created[0].finish({ stopReason: "error", errorMessage: "boom", content: [] });
+      const res: any = await run;
+      expect(res.details.status).toBe("error");
+      expect(pi.appendUsage).toHaveBeenCalledTimes(1);
+      expect(pi.appendUsage.mock.calls[0][0].usage).toEqual(U(1));
+    });
+
+    it("records billed turns of a run aborted by the parent", async () => {
+      writeConfig({ maxConcurrent: 0 });
+      const created = installSessions();
+      const pi = usagePi();
+      const ac = new AbortController();
+      const run = runAgentTool(tmpCwd, args("p"), ac.signal, undefined, fakeCtx(), pi);
+      await settle();
+      created[0].emit(billed(1));
+      ac.abort();
+      created[0].finish();
+      const res: any = await run;
+      expect(res.details.status).toBe("aborted");
+      expect(pi.appendUsage.mock.calls.map((c: any[]) => c[0].model)).toEqual(["model-1"]);
+    });
+
+    it("records billed turns of a cancelled background run", async () => {
+      writeConfig({ maxConcurrent: 0 });
+      const created = installSessions();
+      const pi = usagePi();
+      const controls = createAgentControlRegistry();
+      let agentId = "";
+      const run = runAgentTool(tmpCwd, args("p"), undefined, undefined, fakeCtx(), pi, "call-1", controls, {
+        background: true,
+        onAgentId: (id) => (agentId = id),
+      });
+      await settle();
+      created[0].emit(billed(1));
+      controls.stop(agentId, "cancel" as any);
+      created[0].finish();
+      const res: any = await run;
+      expect(res.details.status).not.toBe("completed");
+      expect(pi.appendUsage).toHaveBeenCalledTimes(1);
+    });
+
+    it("forwards child usage entries and compaction usage once at run end", async () => {
+      writeConfig({ maxConcurrent: 0 });
+      const entries: any[] = [
+        { type: "message", id: "m1" },
+        { type: "usage", id: "u1", kind: "cache_warm", provider: "pp", model: "mm", usage: U(5), note: "warm" },
+        { type: "compaction", id: "c1", summary: "s", usage: U(7) },
+        { type: "compaction", id: "c2", summary: "s" },
+      ];
+      (SessionManager.inMemory as any).mockReturnValue({ getEntries: () => entries });
+      const created = installSessions();
+      const pi = usagePi();
+      const run = runAgentTool(tmpCwd, args("p"), undefined, undefined, fakeCtx(), pi);
+      await settle();
+      created[0].session.model = { provider: "cp", id: "cm" };
+      created[0].finish(done);
+      const res: any = await run;
+      const id = res.details.agentId;
+      expect(pi.appendUsage.mock.calls.map((c: any[]) => c[0])).toEqual([
+        { kind: "subagent", provider: "pp", model: "mm", usage: U(5), note: `t ${id} cache_warm: warm` },
+        { kind: "subagent", provider: "cp", model: "cm", usage: U(7), note: `t ${id} compaction` },
+      ]);
+    });
+
+    it("a continued background run forwards only entries added since the last run", async () => {
+      writeConfig({ maxConcurrent: 0 });
+      const entries: any[] = [{ type: "usage", id: "u1", kind: "k", provider: "pp", model: "mm", usage: U(1) }];
+      (SessionManager.inMemory as any).mockReturnValue({ getEntries: () => entries });
+      const created = installSessions();
+      const pi = usagePi();
+      let handle: any;
+      const run = runAgentTool(tmpCwd, args("p"), undefined, undefined, fakeCtx(), pi, "call-1", undefined, {
+        background: true,
+        keepAlive: () => true,
+        onIdle: (_r, h) => (handle = h),
+      });
+      await settle();
+      created[0].finish(done);
+      await settle();
+      expect(handle).toBeDefined();
+      expect(pi.appendUsage).toHaveBeenCalledTimes(1);
+      entries.push({ type: "usage", id: "u2", kind: "k", provider: "pp", model: "mm", usage: U(2) });
+      handle.continueWith("next");
+      await settle();
+      created[0].finish(done);
+      await settle();
+      handle.dispose("cancel");
+      await run;
+      expect(pi.appendUsage.mock.calls.map((c: any[]) => c[0].usage)).toEqual([U(1), U(2)]);
+    });
+
+    it("a host without appendUsage runs unchanged", async () => {
+      writeConfig({ maxConcurrent: 0 });
+      const created = installSessions();
+      const pi = fakePi();
+      const run = runAgentTool(tmpCwd, args("p"), undefined, undefined, fakeCtx(), pi);
+      await settle();
+      created[0].emit(billed(1));
+      created[0].finish(done);
+      const res: any = await run;
+      expect(res.details.status).toBe("completed");
+      expect(res.content[0].text).toBe("done");
+    });
+
+    it("a throwing appendUsage never changes the result", async () => {
+      writeConfig({ maxConcurrent: 0 });
+      (SessionManager.inMemory as any).mockReturnValue({
+        getEntries: () => [{ type: "compaction", id: "c1", usage: U(1) }],
+      });
+      const created = installSessions();
+      const pi = usagePi(
+        vi.fn(() => {
+          throw new Error("disk full");
+        }),
+      );
+      const run = runAgentTool(tmpCwd, args("p"), undefined, undefined, fakeCtx(), pi);
+      await settle();
+      created[0].session.model = { provider: "cp", id: "cm" };
+      created[0].emit(billed(1));
+      created[0].finish(done);
+      const res: any = await run;
+      expect(res.details.status).toBe("completed");
+      expect(res.content[0].text).toBe("done");
+      expect(pi.appendUsage).toHaveBeenCalled();
     });
   });
 });

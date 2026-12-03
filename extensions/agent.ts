@@ -37,6 +37,8 @@ import {
   type LoadExtensionsResult,
   type ModelRuntime,
   parseFrontmatter,
+  type SessionEntry,
+  type UsageRecord,
   SessionManager,
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
@@ -1010,6 +1012,66 @@ export function createUsageAccumulator(): {
       return { input, output, total };
     },
   };
+}
+
+// ─── Parent usage accounting ─────────────────────────────────────────
+//
+// A child's in-memory session never reaches the parent session file, so its
+// spend is recorded there as pi usage entries. See change: record-subagent-usage.
+
+/**
+ * The parent's `pi.appendUsage` (pi >= 1.8), best-effort: a no-op on older
+ * hosts, and a throwing call never reaches the run (design D3).
+ */
+export function makeUsageRecorder(pi: ExtensionAPI): (record: UsageRecord) => void {
+  const append = (pi as { appendUsage?: (r: UsageRecord) => void }).appendUsage;
+  if (typeof append !== "function") return () => {};
+  return (record) => {
+    try {
+      append.call(pi, record);
+    } catch {
+      /* accounting only — never fail the subagent */
+    }
+  };
+}
+
+/** Usage record for a child assistant message that carries usage, else `undefined`. */
+export function usageRecordFromMessage(message: unknown, note: string): UsageRecord | undefined {
+  const m = message as { role?: string; provider?: string; model?: string; usage?: UsageRecord["usage"] };
+  if (m?.role !== "assistant" || !m.usage || !m.provider || !m.model) return undefined;
+  return { kind: "subagent", provider: m.provider, model: m.model, usage: m.usage, note };
+}
+
+/**
+ * Usage the child session accounted outside its assistant messages — usage
+ * entries from child extensions and compaction usage — not yet in `seen`
+ * (design D2). Compactions carry no model; `childModel` attributes them.
+ */
+export function extraUsageRecords(
+  entries: readonly SessionEntry[],
+  seen: Set<string>,
+  childModel: { provider?: string; id?: string } | undefined,
+  note: string,
+): UsageRecord[] {
+  const out: UsageRecord[] = [];
+  for (const e of entries) {
+    if (seen.has(e.id)) continue;
+    if (e.type === "usage") {
+      seen.add(e.id);
+      const why = e.note ? `${e.kind}: ${e.note}` : e.kind;
+      out.push({ kind: "subagent", provider: e.provider, model: e.model, usage: e.usage, note: `${note} ${why}` });
+    } else if (e.type === "compaction" && e.usage && childModel?.provider && childModel.id) {
+      seen.add(e.id);
+      out.push({
+        kind: "subagent",
+        provider: childModel.provider,
+        model: childModel.id,
+        usage: e.usage,
+        note: `${note} compaction`,
+      });
+    }
+  }
+  return out;
 }
 
 /**
@@ -2183,6 +2245,22 @@ export async function runAgentTool(
   let unsubscribe: (() => void) | undefined;
   let abortHandler: (() => void) | undefined;
 
+  // ── Parent usage accounting (change: record-subagent-usage) ──
+  const recordUsage = makeUsageRecorder(pi);
+  const usageNote = `${args.subagent_type} ${agentId}`;
+  let childSessionManager: { getEntries(): SessionEntry[] } | undefined;
+  const forwardedUsageIds = new Set<string>();
+  /** Record the child's not-yet-forwarded extra usage (design D2). Idempotent. */
+  function forwardExtraUsage(): void {
+    try {
+      const entries = childSessionManager?.getEntries();
+      if (!entries) return;
+      for (const rec of extraUsageRecords(entries, forwardedUsageIds, session?.model, usageNote)) recordUsage(rec);
+    } catch {
+      /* accounting only */
+    }
+  }
+
   function snapshotDetails(status: AgentStatus, error?: string): AgentDetails {
     return buildDetails({
       agentId,
@@ -2483,6 +2561,7 @@ export async function runAgentTool(
 
     // ── Construct in-memory subagent session ──
     const sessionManager = SessionManager.inMemory(cwd);
+    childSessionManager = sessionManager;
     // Project trust is resolved for the child's own cwd and never prompts;
     // untrusted → no project settings / extensions / SYSTEM.md. See change:
     // add-subagent-orchestration (D3).
@@ -2621,6 +2700,10 @@ export async function runAgentTool(
       }
 
       usage.observe(event);
+      if (event.type === "message_end") {
+        const rec = usageRecordFromMessage(event.message, usageNote);
+        if (rec) recordUsage(rec);
+      }
       const pairing = tracker.onEvent(event); // null on non-tool, { input } on end
       const newActivity = activityFromEvent(event);
       if (newActivity !== undefined) activity = newActivity ?? undefined;
@@ -2886,6 +2969,7 @@ export async function runAgentTool(
         promptSent = true;
         await session.prompt(prompt);
       }
+      forwardExtraUsage();
       busPhaseVar = "settling";
 
       // ── Aborted (parent) or stopped (`subagents:stop`)? ──
@@ -2914,6 +2998,7 @@ export async function runAgentTool(
     const message = err instanceof Error ? err.message : String(err);
     return failWith("error", message, `Subagent failed: ${message}`);
   } finally {
+    forwardExtraUsage(); // idempotent: a throwing prompt skipped the in-loop call
     releaseControl();
     releaseSlot?.();
     if (abortHandler) ctrl.signal.removeEventListener("abort", abortHandler);

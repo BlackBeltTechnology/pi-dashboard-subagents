@@ -8,6 +8,8 @@ All notable changes to this package are documented here. Format follows
 
 ### Added
 
+- **Subagent spend counts in the parent session.** Each billed child assistant message is recorded in the parent as a pi usage entry (`kind: "subagent"`, the child's provider / model / full usage incl. cost, `note: "<subagent_type> <agentId>"`), so the parent's footer cost, session stats and `/session` per-model breakdown include subagent spend — for completed, failed, aborted and cancelled runs. At each run end, usage the child session accounted outside its messages (usage entries from extensions loaded in the child, auto-compaction usage) is forwarded once. Needs pi ≥ 1.8 (`pi.appendUsage`); a no-op on older pi, and a recording failure never affects the run. See change: record-subagent-usage.
+
 - `AgentControl` `wait` progress updates carry `details.agents`: one structured entry per covered child, same order as `details.progress`, same shape as the final return's `details.agents` minus `result` and `error`. Additive; `progress`, `counts` and the text lines are unchanged. See change: add-wait-progress-roster.
 
 ### Fixed

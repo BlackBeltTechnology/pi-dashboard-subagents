@@ -47,9 +47,9 @@
     "@sinclair/typebox": "^0.34.49"
   },
   "devDependencies": {
-    "@earendil-works/pi-ai": "^1.0.4",
-    "@earendil-works/pi-coding-agent": "^1.0.4",
-    "@earendil-works/pi-tui": "^1.0.4",
+    "@earendil-works/pi-ai": "^1.8.0",
+    "@earendil-works/pi-coding-agent": "^1.8.0",
+    "@earendil-works/pi-tui": "^1.8.0",
     "@eslint/js": "^10.0.1",
     "@sinclair/typebox": "^0.34.49",
     "@types/node": "^25.8.0",
